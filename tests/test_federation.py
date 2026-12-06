@@ -338,7 +338,7 @@ class TestFederatedScoping:
         """A user with a role on one project, authenticated federatively."""
         user = db.create_user(name="alice@example.org", domain_id="default")
         project = db.create_project(name="tenant-a", domain_id="default")
-        role = db.create_role(name="member")
+        role = db.get_role_by_name("member")
         db.assign_role_to_user_on_project(role.id, user.id, project.id)
         db.create_project(name="tenant-b", domain_id="default")
 
@@ -357,8 +357,14 @@ class TestFederatedScoping:
         assert [p["id"] for p in response.json()["projects"]] == [project.id]
 
     def test_lists_domains(self, client, federated_token):
-        unscoped, _user, _project = federated_token
+        """Domains the user holds a domain-scoped role on, as Keystone's
+        list_domains_for_user; a project role alone yields none."""
+        unscoped, user, _project = federated_token
 
+        response = client.get("/v3/OS-FEDERATION/domains", headers={"X-Auth-Token": unscoped})
+        assert response.json()["domains"] == []
+
+        db.assign_role_to_user_on_domain(db.get_role_by_name("reader").id, user.id, "default")
         response = client.get("/v3/OS-FEDERATION/domains", headers={"X-Auth-Token": unscoped})
         assert [d["id"] for d in response.json()["domains"]] == ["default"]
 
@@ -378,7 +384,8 @@ class TestFederatedScoping:
         body = response.json()["token"]
         assert body["user"]["id"] == user.id
         assert body["project"]["id"] == project.id
-        assert [role["name"] for role in body["roles"]] == ["member"]
+        # member implies reader, and tokens carry implied roles.
+        assert [role["name"] for role in body["roles"]] == ["member", "reader"]
         assert body["user"]["OS-FEDERATION"]["identity_provider"]["id"] == IDP
         assert "catalog" in body
 
@@ -401,7 +408,7 @@ class TestMappedGroupsAndProjects:
         db.create_user(name="bob@example.org", domain_id="default")
         group = db.create_group(name="hpc-users", domain_id="default")
         project = db.create_project(name="shared", domain_id="default")
-        role = db.create_role(name="member")
+        role = db.get_role_by_name("member")
         db.assign_role_to_group_on_project(role.id, group.id, project.id)
 
         client.put(
@@ -544,7 +551,7 @@ class TestFederatedRescopePrivilege:
     ):
         user = db.create_user(name="alice@example.org", domain_id="default")
         project = db.create_project(name="hers", domain_id="default")
-        role = db.create_role(name="member")
+        role = db.get_role_by_name("member")
         db.assign_role_to_user_on_project(role.id, user.id, project.id)
 
         token = _access_token(oidc_client, "alice", "alice@example.org")
@@ -564,7 +571,8 @@ class TestFederatedRescopePrivilege:
         )
 
         assert response.status_code == 200
-        assert [r["name"] for r in response.json()["token"]["roles"]] == ["member"]
+        # Only that project's role, plus the role it implies.
+        assert [r["name"] for r in response.json()["token"]["roles"]] == ["member", "reader"]
         from emulator.core.simple_auth import validate_token_simple
 
         assert validate_token_simple(response.headers["X-Subject-Token"]).is_admin is False

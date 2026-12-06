@@ -137,7 +137,46 @@ curl -s -X DELETE "http://localhost:5000/v3/projects/{project_id}/users/{user_id
 # List role assignments
 curl -s "http://localhost:5000/v3/role_assignments" \
   -H "X-Auth-Token: $TOKEN" | jq
+
+# ...on one project, with user, group, role, project and domain names
+curl -s "http://localhost:5000/v3/role_assignments?scope.project.id={project_id}&include_names=true" \
+  -H "X-Auth-Token: $TOKEN" | jq
+
+# ...effective: group grants expanded to members, implied roles added
+curl -s "http://localhost:5000/v3/role_assignments?user.id={user_id}&effective" \
+  -H "X-Auth-Token: $TOKEN" | jq
+
+# Projects and domains the token's user can scope to
+curl -s "http://localhost:5000/v3/auth/projects" -H "X-Auth-Token: $TOKEN" | jq
+curl -s "http://localhost:5000/v3/auth/domains" -H "X-Auth-Token: $TOKEN" | jq
 ```
+
+### Implied roles
+
+```bash
+# All inference rules (bootstrap: admin -> manager -> member -> reader)
+curl -s "http://localhost:5000/v3/role_inferences" -H "X-Auth-Token: $TOKEN" | jq
+
+# Make one role imply another; check, show, list and remove
+curl -s -X PUT "http://localhost:5000/v3/roles/{prior_role_id}/implies/{implied_role_id}" \
+  -H "X-Auth-Token: $TOKEN" | jq
+curl -s -I "http://localhost:5000/v3/roles/{prior_role_id}/implies/{implied_role_id}" \
+  -H "X-Auth-Token: $TOKEN"                # 204 when the rule exists
+curl -s "http://localhost:5000/v3/roles/{prior_role_id}/implies" -H "X-Auth-Token: $TOKEN" | jq
+curl -s -X DELETE "http://localhost:5000/v3/roles/{prior_role_id}/implies/{implied_role_id}" \
+  -H "X-Auth-Token: $TOKEN"
+```
+
+### Federated users
+
+```bash
+# Find the user holding a federated identity
+curl -s "http://localhost:5000/v3/users?idp_id=keycloak&protocol_id=openid&unique_id=alice%2540example.org" \
+  -H "X-Auth-Token: $TOKEN" | jq
+```
+
+The stored unique ID is itself URL-quoted (`alice%40example.org`), so in a query
+string its `%` is encoded once more. See [federation.md](./federation.md#federated-users).
 
 ### Groups
 

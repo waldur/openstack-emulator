@@ -43,6 +43,9 @@ dev = [
     "ruff==0.16.1",
     "mypy==2.3.0",
     "openstacksdk>=4.7.1",
+    # What Waldur's OpenStack plugin speaks to Keystone with; the federated
+    # access tests drive the emulator through it.
+    "python-keystoneclient>=5.0.0",
 ]
 
 [project.scripts]

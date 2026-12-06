@@ -1,5 +1,7 @@
 """In-memory database for OpenStack emulator."""
 
+import copy
+import hashlib
 import ipaddress
 import json
 import logging
@@ -60,6 +62,7 @@ from emulator.core.models import (
     ImageStatus,
     ImageTask,
     ImageVisibility,
+    ImpliedRole,
     Keypair,
     L7Policy,
     L7PolicyAction,
@@ -353,6 +356,7 @@ class Database:
         self._users: dict[str, User] = {}
         self._roles: dict[str, Role] = {}
         self._role_assignments: list[RoleAssignment] = []
+        self._implied_roles: list[ImpliedRole] = []
         self._groups: dict[str, Group] = {}
         self._group_memberships: dict[str, set[str]] = {}  # group_id -> set of user_ids
         self._services: dict[str, Service] = {}
@@ -635,6 +639,14 @@ class Database:
         self._roles[reader_role.id] = reader_role
         self._roles[manager_role.id] = manager_role
 
+        # The inference chain keystone-manage bootstrap creates since 2023.2
+        # (keystone/cmd/bootstrap.py): admin -> manager -> member -> reader.
+        self._implied_roles = [
+            ImpliedRole(prior_role_id=admin_role.id, implied_role_id=manager_role.id),
+            ImpliedRole(prior_role_id=manager_role.id, implied_role_id=member_role.id),
+            ImpliedRole(prior_role_id=member_role.id, implied_role_id=reader_role.id),
+        ]
+
         # Assign admin role to admin user on admin project
         self._role_assignments.append(
             RoleAssignment(
@@ -852,7 +864,9 @@ class Database:
 
             # Roles the user genuinely holds on this project. Keep these apart
             # from the fallback below: only real assignments confer privilege.
-            explicit_roles = self.get_user_roles_on_project(user.id, project.id) if project else []
+            explicit_roles = (
+                self.get_token_roles_on_project(user.id, project.id, groups) if project else []
+            )
             if roles is not None:
                 explicit_roles = list(roles)
             token_roles = list(explicit_roles)
@@ -2706,8 +2720,13 @@ class Database:
         enabled: bool = True,
         default_project_id: str | None = None,
         user_id: str | None = None,
+        federated: list[dict[str, str]] | None = None,
     ) -> User:
-        """Create a new user."""
+        """Create a new user.
+
+        ``federated`` holds flat ``{"idp_id", "protocol_id", "unique_id"}``
+        rows (see :attr:`User.federated`).
+        """
         with self._lock:
             import hashlib
 
@@ -2722,6 +2741,7 @@ class Database:
                 enabled=enabled,
                 password_hash=password_hash,
                 email=email,
+                federated=[dict(row) for row in federated or []],
             )
             self._users[uid] = user
             if self.auto_save:
@@ -2746,19 +2766,119 @@ class Database:
         domain_id: str | None = None,
         enabled: bool | None = None,
         name: str | None = None,
+        idp_id: str | None = None,
+        protocol_id: str | None = None,
+        unique_id: str | None = None,
     ) -> list[User]:
-        """List users with optional filtering."""
+        """List users with optional filtering.
+
+        Any of ``idp_id``, ``protocol_id`` and ``unique_id`` switches to
+        Keystone's federated listing (``get_federated_users`` in
+        ``keystone/identity/shadow_backends/sql.py``): only users with a
+        federated identity whose row matches every one given, and ``name``
+        then matches that identity's display name.
+        """
         with self._lock:
             users = list(self._users.values())
             if domain_id:
                 users = [u for u in users if u.domain_id == domain_id]
             if enabled is not None:
                 users = [u for u in users if u.enabled == enabled]
+            if idp_id or protocol_id or unique_id:
+                wanted = {
+                    key: value
+                    for key, value in (
+                        ("idp_id", idp_id),
+                        ("protocol_id", protocol_id),
+                        ("unique_id", unique_id),
+                        ("display_name", name),
+                    )
+                    if value
+                }
+                return [
+                    u
+                    for u in users
+                    if any(
+                        all(row.get(key) == value for key, value in wanted.items())
+                        for row in u.federated
+                    )
+                ]
             if name:
                 # Exact, as Keystone: clients look users up by name with
-                # find(), which fails when more than one comes back.
-                users = [u for u in users if u.name == name]
+                # find(), which fails when more than one comes back. Keystone
+                # also matches federated users by their display name.
+                users = [
+                    u
+                    for u in users
+                    if u.name == name or any(row.get("display_name") == name for row in u.federated)
+                ]
             return users
+
+    def get_federated_user(self, idp_id: str, protocol_id: str, unique_id: str) -> User | None:
+        """The user holding a federated identity, as Keystone's shadow backend
+        finds it: by identity provider, protocol and unique ID, whatever its
+        domain."""
+        with self._lock:
+            for user in self._users.values():
+                for row in user.federated:
+                    if (
+                        row["idp_id"] == idp_id
+                        and row["protocol_id"] == protocol_id
+                        and row["unique_id"] == unique_id
+                    ):
+                        return user
+            return None
+
+    def shadow_federated_user(
+        self,
+        idp_id: str,
+        protocol_id: str,
+        unique_id: str,
+        display_name: str,
+        domain_id: str,
+        email: str | None = None,
+    ) -> User:
+        """Find or create the shadow user of a federated login.
+
+        Mirrors ``_shadow_federated_user`` in ``keystone/identity/core.py``: a
+        user who already holds the identity (pre-provisioned with
+        ``federated``, or shadowed by an earlier login) is reused, with its
+        display name and mapped email refreshed. Otherwise a user is created in
+        ``domain_id`` with the ID Keystone derives from it
+        (``create_federated_user`` and ``id_generators/sha256.py``):
+        ``sha256(domain_id + "user" + unique_id)``.
+        """
+        with self._lock:
+            user = self.get_federated_user(idp_id, protocol_id, unique_id)
+            if user is not None:
+                for row in user.federated:
+                    if (
+                        row["idp_id"] == idp_id
+                        and row["protocol_id"] == protocol_id
+                        and row["unique_id"] == unique_id
+                    ):
+                        row["display_name"] = display_name
+                if email:
+                    user.email = email
+                if self.auto_save:
+                    self.save()
+                return user
+
+            user_id = hashlib.sha256(f"{domain_id}user{unique_id}".encode()).hexdigest()
+            return self.create_user(
+                name=display_name,
+                domain_id=domain_id,
+                email=email or "",
+                user_id=user_id,
+                federated=[
+                    {
+                        "idp_id": idp_id,
+                        "protocol_id": protocol_id,
+                        "unique_id": unique_id,
+                        "display_name": display_name,
+                    }
+                ],
+            )
 
     def update_user(
         self,
@@ -2769,6 +2889,7 @@ class Database:
         enabled: bool | None = None,
         password: str | None = None,
         default_project_id: str | None = None,
+        federated: list[dict[str, str]] | None = None,
     ) -> User | None:
         """Update a user."""
         with self._lock:
@@ -2788,6 +2909,9 @@ class Database:
                     user.password_hash = hashlib.sha256(password.encode()).hexdigest()
                 if default_project_id is not None:
                     user.default_project_id = default_project_id
+                if federated is not None:
+                    # Keystone replaces the user's federated objects outright.
+                    user.federated = [dict(row) for row in federated]
                 user.updated_at = datetime.now(timezone.utc)
                 if self.auto_save:
                     self.save()
@@ -2897,6 +3021,12 @@ class Database:
                 # Remove role assignments
                 self._role_assignments = [
                     ra for ra in self._role_assignments if ra.role_id != role_id
+                ]
+                # and the inference rules it takes part in
+                self._implied_roles = [
+                    rule
+                    for rule in self._implied_roles
+                    if role_id not in (rule.prior_role_id, rule.implied_role_id)
                 ]
                 if self.auto_save:
                     self.save()
@@ -3063,10 +3193,15 @@ class Database:
             return assignments
 
     def get_user_roles_on_project(self, user_id: str, project_id: str) -> list[dict[str, str]]:
-        """Get all roles a user has on a project (including via groups)."""
+        """Roles granted to the user on the project, directly or through a group.
+
+        Implied roles are not included: this backs the grant listing
+        ``GET /v3/projects/{project_id}/users/{user_id}/roles``. Tokens carry
+        implied roles too; see :meth:`get_token_roles_on_project`.
+        """
         with self._lock:
-            roles = []
-            role_ids = set()
+            roles: list[dict[str, str]] = []
+            role_ids: set[str] = set()
 
             # Direct assignments
             for ra in self._role_assignments:
@@ -3089,6 +3224,234 @@ class Database:
                                     role_ids.add(ra.role_id)
 
             return roles
+
+    def get_token_roles_on_project(
+        self, user_id: str, project_id: str, group_ids: list[str] | None = None
+    ) -> list[dict[str, str]]:
+        """The roles a project-scoped token for the user carries.
+
+        As Keystone's ``TokenModel._get_project_roles``: the user's effective
+        assignments on the project, so direct ones, those held through groups
+        (stored memberships, plus a federated token's mapped ``group_ids``),
+        and every role these imply. Domain-specific roles are left out.
+        """
+        with self._lock:
+            roles: list[dict[str, str]] = []
+            seen: set[str] = set()
+            for entity in self.list_effective_role_assignments(
+                user_id=user_id, project_id=project_id, extra_group_ids=group_ids
+            ):
+                role = self._roles.get(entity["role_id"])
+                if role and role.id not in seen:
+                    roles.append({"id": role.id, "name": role.name})
+                    seen.add(role.id)
+            return roles
+
+    # Implied roles
+
+    def create_implied_role(self, prior_role_id: str, implied_role_id: str) -> ImpliedRole:
+        """Add an inference rule; adding one that exists is a no-op."""
+        with self._lock:
+            rule = self.get_implied_role(prior_role_id, implied_role_id)
+            if rule is None:
+                rule = ImpliedRole(prior_role_id=prior_role_id, implied_role_id=implied_role_id)
+                self._implied_roles.append(rule)
+                if self.auto_save:
+                    self.save()
+            return rule
+
+    def get_implied_role(self, prior_role_id: str, implied_role_id: str) -> ImpliedRole | None:
+        """The inference rule from one role to another, if there is one."""
+        with self._lock:
+            for rule in self._implied_roles:
+                if rule.prior_role_id == prior_role_id and rule.implied_role_id == implied_role_id:
+                    return rule
+            return None
+
+    def list_implied_roles(self, prior_role_id: str | None = None) -> list[ImpliedRole]:
+        """Inference rules, optionally only those of one prior role."""
+        with self._lock:
+            return [
+                rule
+                for rule in self._implied_roles
+                if prior_role_id is None or rule.prior_role_id == prior_role_id
+            ]
+
+    def delete_implied_role(self, prior_role_id: str, implied_role_id: str) -> bool:
+        """Remove an inference rule."""
+        with self._lock:
+            rule = self.get_implied_role(prior_role_id, implied_role_id)
+            if rule is None:
+                return False
+            self._implied_roles.remove(rule)
+            if self.auto_save:
+                self.save()
+            return True
+
+    def _add_implied_roles(self, entities: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Expand implied roles, as ``add_implied_roles`` in
+        ``keystone/assignment/core.py``: each implied role becomes a copy of the
+        entity it was reached from, with that entity's role as
+        ``indirect.role_id``. Chains are followed; cycles are not."""
+        results = list(entities)
+        to_check = list(entities)
+        checked: list[dict[str, Any]] = []
+        while to_check:
+            entity = to_check.pop()
+            checked.append(entity)
+            for rule in self.list_implied_roles(entity["role_id"]):
+                implied = copy.deepcopy(entity)
+                implied["role_id"] = rule.implied_role_id
+                implied.setdefault("indirect", {})["role_id"] = entity["role_id"]
+                if implied in checked:
+                    continue
+                results.append(implied)
+                to_check.append(implied)
+        return results
+
+    def list_effective_role_assignments(
+        self,
+        user_id: str | None = None,
+        project_id: str | None = None,
+        domain_id: str | None = None,
+        role_id: str | None = None,
+        extra_group_ids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Effective role assignments, as Keystone lists them with ``effective``.
+
+        Follows ``_list_effective_role_assignments`` in
+        ``keystone/assignment/core.py``:
+
+        * a group grant becomes one entity per member user, carrying
+          ``indirect.group_id``; group entities themselves are not returned;
+        * implied roles are added (see :meth:`_add_implied_roles`);
+        * domain-specific roles are then dropped, and ``role_id`` is applied
+          last, so it also matches roles that were only implied.
+
+        ``extra_group_ids`` adds groups the user belongs to only for this
+        request: a federated token's mapped groups, which Keystone counts for
+        ``/v3/auth/projects`` without storing a membership.
+
+        Inherited assignments are not expanded: the emulator has no API that
+        creates them.
+        """
+        with self._lock:
+            direct = self.list_role_assignments(project_id=project_id, domain_id=domain_id)
+            user_groups: set[str] = set(extra_group_ids or [])
+            if user_id:
+                user_groups |= {
+                    group_id
+                    for group_id, members in self._group_memberships.items()
+                    if user_id in members
+                }
+
+            entities: list[dict[str, Any]] = []
+            for assignment in direct:
+                if assignment.inherited:
+                    continue
+                entity = assignment.as_entity()
+                if assignment.user_id:
+                    if user_id is None or assignment.user_id == user_id:
+                        entities.append(entity)
+                    continue
+                group_id = assignment.group_id
+                if group_id is None:
+                    continue
+                if user_id is not None:
+                    members: set[str] = {user_id} if group_id in user_groups else set()
+                else:
+                    members = set(self._group_memberships.get(group_id, set()))
+                for member_id in sorted(members):
+                    expanded = {k: v for k, v in entity.items() if k != "group_id"}
+                    expanded["user_id"] = member_id
+                    expanded["indirect"] = {"group_id": group_id}
+                    entities.append(expanded)
+
+            entities = self._add_implied_roles(entities)
+            entities = [
+                e for e in entities if not getattr(self._roles.get(e["role_id"]), "domain_id", None)
+            ]
+            if role_id:
+                entities = [e for e in entities if e["role_id"] == role_id]
+            return entities
+
+    def add_names_to_role_assignments(self, entities: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Add the names ``include_names`` asks for, as
+        ``_get_names_from_role_assignments`` in ``keystone/assignment/core.py``:
+        a user or group that no longer exists gets empty names."""
+        with self._lock:
+            named = []
+            for entity in entities:
+                entity = copy.deepcopy(entity)
+                if "domain_id" in entity:
+                    domain = self._domains.get(entity["domain_id"])
+                    entity["domain_name"] = domain.name if domain else ""
+                if "user_id" in entity:
+                    user = self._users.get(entity["user_id"])
+                    if user is None:
+                        entity.update(user_name="", user_domain_id="", user_domain_name="")
+                    else:
+                        user_domain = self._domains.get(user.domain_id)
+                        entity.update(
+                            user_name=user.name,
+                            user_domain_id=user.domain_id,
+                            user_domain_name=user_domain.name if user_domain else "",
+                        )
+                if "group_id" in entity:
+                    group = self._groups.get(entity["group_id"])
+                    if group is None:
+                        entity.update(group_name="", group_domain_id="", group_domain_name="")
+                    else:
+                        group_domain = self._domains.get(group.domain_id)
+                        entity.update(
+                            group_name=group.name,
+                            group_domain_id=group.domain_id,
+                            group_domain_name=group_domain.name if group_domain else "",
+                        )
+                if "project_id" in entity:
+                    project = self._projects.get(entity["project_id"])
+                    project_domain = self._domains.get(project.domain_id) if project else None
+                    entity.update(
+                        project_name=project.name if project else "",
+                        project_domain_id=project.domain_id if project else "",
+                        project_domain_name=project_domain.name if project_domain else "",
+                    )
+                role = self._roles.get(entity["role_id"])
+                entity["role_name"] = role.name if role else ""
+                if role and role.domain_id:
+                    role_domain = self._domains.get(role.domain_id)
+                    entity["role_domain_id"] = role.domain_id
+                    entity["role_domain_name"] = role_domain.name if role_domain else ""
+                named.append(entity)
+            return named
+
+    def list_projects_for_user(
+        self, user_id: str, group_ids: list[str] | None = None
+    ) -> list[Project]:
+        """Projects the user holds an effective role on: ``GET /v3/auth/projects``.
+
+        As ``list_projects_for_user`` in ``keystone/assignment/core.py``, plus
+        the projects of a federated token's groups. Disabled projects are
+        included, as Keystone includes them.
+        """
+        with self._lock:
+            entities = self.list_effective_role_assignments(
+                user_id=user_id, extra_group_ids=group_ids
+            )
+            project_ids = sorted({e["project_id"] for e in entities if "project_id" in e})
+            return [self._projects[pid] for pid in project_ids if pid in self._projects]
+
+    def list_domains_for_user(
+        self, user_id: str, group_ids: list[str] | None = None
+    ) -> list[Domain]:
+        """Domains the user holds an effective domain-scoped role on:
+        ``GET /v3/auth/domains``."""
+        with self._lock:
+            entities = self.list_effective_role_assignments(
+                user_id=user_id, extra_group_ids=group_ids
+            )
+            domain_ids = sorted({e["domain_id"] for e in entities if "domain_id" in e})
+            return [self._domains[did] for did in domain_ids if did in self._domains]
 
     # Group operations
     def create_group(
@@ -3506,6 +3869,7 @@ class Database:
             self._users.clear()
             self._roles.clear()
             self._role_assignments.clear()
+            self._implied_roles.clear()
             self._groups.clear()
             self._group_memberships.clear()
             self._services.clear()

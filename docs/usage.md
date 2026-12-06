@@ -323,6 +323,38 @@ Load a custom preset from disk (mirror the schema of any built-in file):
 openstack-emulator --preset-file ./my-preset.yaml
 ```
 
+### The keystone section
+
+```yaml
+keystone:
+  domains: [managed, keycloak-users]
+  roles: [operator]                   # extra roles; the bootstrap ones always exist
+  projects:
+    - name: demo-tenant
+      domain: managed
+      users:                          # users created with a role on this project
+        - name: alice
+          roles: [member]
+  users:                              # standalone users
+    - name: carol
+      id: 6f1c2d3e4b5a49c88d7e6f5a4b3c2d1e   # fixed ID, e.g. a Keycloak identity
+      domain: keycloak-users                 # driver's UUID without dashes
+      federated:
+        - idp_id: keycloak
+          protocols: [{protocol_id: openid, unique_id: carol%40example.org}]
+      roles:
+        - {project: demo-tenant, role: member}
+  groups:
+    - name: hpc-users
+      domain: managed
+      users: [alice]
+      role_assignments: [{project: demo-tenant, role: reader}]
+```
+
+Standalone users are how a preset stands in for a domain-specific identity
+backend with fixed user IDs, or for users pre-provisioned for federated login;
+see [federation.md](./federation.md#federated-users).
+
 In Kubernetes the same flags are surfaced as the `preset.name` and `customPreset.{enabled,yaml}` chart values — see [Kubernetes Deployment](./kubernetes.md).
 
 ## Related Documentation

@@ -4,6 +4,7 @@ import json
 import logging
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import jwt
@@ -13,6 +14,7 @@ from pydantic import BaseModel, Field
 from emulator.core.database import db
 from emulator.core.exceptions import ScopeUnauthorizedError
 from emulator.core.federation import MappingError, process_rules
+from emulator.core.models import format_role_assignment
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +95,20 @@ class ProjectTagsUpdate(BaseModel):
     tags: list[str] = Field(default_factory=list)
 
 
+class FederatedProtocol(BaseModel):
+    """One protocol of a user's federated identity."""
+
+    protocol_id: str
+    unique_id: str
+
+
+class FederatedObject(BaseModel):
+    """A user's identity at one identity provider (Keystone, since Ussuri)."""
+
+    idp_id: str
+    protocols: list[FederatedProtocol] = Field(min_length=1)
+
+
 class UserCreate(BaseModel):
     """User creation request."""
 
@@ -103,6 +119,7 @@ class UserCreate(BaseModel):
     description: str = ""
     enabled: bool = True
     default_project_id: str | None = None
+    federated: list[FederatedObject] | None = None
 
 
 class UserUpdate(BaseModel):
@@ -114,6 +131,41 @@ class UserUpdate(BaseModel):
     description: str | None = None
     enabled: bool | None = None
     default_project_id: str | None = None
+    federated: list[FederatedObject] | None = None
+
+
+def _federated_rows(
+    federated: list[FederatedObject] | None, display_name: str
+) -> list[dict[str, str]] | None:
+    """Validate a ``federated`` attribute and flatten it to stored rows.
+
+    As ``_validate_federated_objects`` in ``keystone/identity/core.py``, the
+    identity provider and each protocol must exist (400 otherwise).
+    """
+    if federated is None:
+        return None
+    rows = []
+    for item in federated:
+        if db.get_identity_provider(item.idp_id) is None:
+            raise HTTPException(
+                status_code=400, detail=f"Could not find Identity Provider: {item.idp_id}."
+            )
+        for protocol in item.protocols:
+            if db.get_federation_protocol(item.idp_id, protocol.protocol_id) is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Could not find federated protocol {protocol.protocol_id} "
+                    f"for Identity Provider: {item.idp_id}.",
+                )
+            rows.append(
+                {
+                    "idp_id": item.idp_id,
+                    "protocol_id": protocol.protocol_id,
+                    "unique_id": protocol.unique_id,
+                    "display_name": display_name,
+                }
+            )
+    return rows
 
 
 class RoleCreate(BaseModel):
@@ -211,6 +263,12 @@ class CredentialUpdate(BaseModel):
 
     blob: str | None = None
     project_id: str | None = None
+
+
+def _query_flag(value: str | None) -> bool:
+    """A boolean query parameter, as Keystone's ``query_filter_is_true``
+    reads it: present with any value but ``0`` is true, an empty value too."""
+    return value is not None and value != "0"
 
 
 def validate_token_header(x_auth_token: str) -> Any:
@@ -810,12 +868,26 @@ async def list_users(
     domain_id: str | None = None,
     enabled: bool | None = None,
     name: str | None = None,
+    idp_id: str | None = None,
+    protocol_id: str | None = None,
+    unique_id: str | None = None,
 ) -> dict[str, Any]:
-    """List users."""
+    """List users.
+
+    ``idp_id``, ``protocol_id`` and ``unique_id`` list only federated users,
+    those whose federated identity matches all the filters given.
+    """
     validate_token_header(x_auth_token)
     if name:
         logger.debug("Searching for user with name: %s", name)
-    users = db.list_users(domain_id=domain_id, enabled=enabled, name=name)
+    users = db.list_users(
+        domain_id=domain_id,
+        enabled=enabled,
+        name=name,
+        idp_id=idp_id,
+        protocol_id=protocol_id,
+        unique_id=unique_id,
+    )
     logger.debug("Found %d users matching criteria", len(users))
 
     response_data = {
@@ -846,8 +918,9 @@ async def create_user(
         description=user_data.description,
         enabled=user_data.enabled,
         default_project_id=user_data.default_project_id,
+        federated=_federated_rows(user_data.federated, user_data.name),
     )
-    return {"user": user.to_dict()}
+    return {"user": user.to_dict(include_federated=True)}
 
 
 @router.get("/v3/users/{user_id}")
@@ -860,7 +933,7 @@ async def get_user(
     user = db.get_user(user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-    return {"user": user.to_dict()}
+    return {"user": user.to_dict(include_federated=True)}
 
 
 @router.patch("/v3/users/{user_id}")
@@ -875,6 +948,9 @@ async def update_user(
     if not user_data:
         raise HTTPException(status_code=400, detail="Missing user in request body")
 
+    existing = db.get_user(user_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="User not found")
     user = db.update_user(
         user_id,
         name=user_data.name,
@@ -883,10 +959,11 @@ async def update_user(
         enabled=user_data.enabled,
         password=user_data.password,
         default_project_id=user_data.default_project_id,
+        federated=_federated_rows(user_data.federated, user_data.name or existing.name),
     )
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-    return {"user": user.to_dict()}
+    return {"user": user.to_dict(include_federated=True)}
 
 
 @router.delete("/v3/users/{user_id}")
@@ -1025,6 +1102,141 @@ async def delete_role(
     if not db.delete_role(role_id):
         raise HTTPException(status_code=404, detail="Role not found")
     return Response(status_code=204)
+
+
+# Implied roles (keystone/api/roles.py, keystone/api/role_inferences.py)
+
+#: Roles that may never be implied: Keystone's
+#: ``[assignment] prohibited_implied_role``, default ``['admin']``.
+PROHIBITED_IMPLIED_ROLES = frozenset({"admin"})
+
+
+def _role_ref(role: Any) -> dict[str, Any]:
+    return {"id": role.id, "links": {"self": f"/v3/roles/{role.id}"}, "name": role.name}
+
+
+def _get_role_or_404(role_id: str) -> Any:
+    role = db.get_role(role_id)
+    if role is None:
+        raise HTTPException(status_code=404, detail=f"Could not find role: {role_id}.")
+    return role
+
+
+def _role_inference_body(prior_role_id: str, implied_role_id: str) -> dict[str, Any]:
+    if db.get_implied_role(prior_role_id, implied_role_id) is None:
+        raise HTTPException(
+            status_code=404, detail=f"{prior_role_id} does not imply {implied_role_id}."
+        )
+    prior = _get_role_or_404(prior_role_id)
+    implied = _get_role_or_404(implied_role_id)
+    return {
+        "role_inference": {"prior_role": _role_ref(prior), "implies": _role_ref(implied)},
+        "links": {"self": f"/v3/roles/{prior_role_id}/implies/{implied_role_id}"},
+    }
+
+
+@router.get("/v3/roles/{prior_role_id}/implies")
+async def list_implied_roles(
+    prior_role_id: str,
+    x_auth_token: str = Header(..., alias="X-Auth-Token"),
+) -> dict[str, Any]:
+    """List the roles a role implies directly."""
+    validate_token_header(x_auth_token)
+    prior = _get_role_or_404(prior_role_id)
+    implies = [
+        _role_ref(role)
+        for rule in db.list_implied_roles(prior_role_id)
+        if (role := db.get_role(rule.implied_role_id)) is not None
+    ]
+    return {
+        "role_inference": {"prior_role": _role_ref(prior), "implies": implies},
+        "links": {"self": f"/v3/roles/{prior_role_id}/implies"},
+    }
+
+
+@router.put("/v3/roles/{prior_role_id}/implies/{implied_role_id}", status_code=201)
+async def create_implied_role(
+    prior_role_id: str,
+    implied_role_id: str,
+    x_auth_token: str = Header(..., alias="X-Auth-Token"),
+) -> dict[str, Any]:
+    """Make one role imply another."""
+    validate_token_header(x_auth_token)
+    prior = _get_role_or_404(prior_role_id)
+    implied = _get_role_or_404(implied_role_id)
+    if implied.name in PROHIBITED_IMPLIED_ROLES:
+        raise HTTPException(status_code=403, detail=f"{implied.id} cannot be an implied roles.")
+    if prior.domain_id is None and implied.domain_id is not None:
+        raise HTTPException(
+            status_code=403, detail="Global role cannot imply a domain-specific role"
+        )
+    if db.get_implied_role(prior_role_id, implied_role_id) is not None:
+        # The SQL backend's handle_conflicts(conflict_type='implied_role').
+        raise HTTPException(
+            status_code=409,
+            detail="Conflict occurred attempting to store implied_role - Duplicate entry.",
+        )
+    db.create_implied_role(prior_role_id, implied_role_id)
+    return _role_inference_body(prior_role_id, implied_role_id)
+
+
+@router.get("/v3/roles/{prior_role_id}/implies/{implied_role_id}")
+async def get_implied_role(
+    prior_role_id: str,
+    implied_role_id: str,
+    x_auth_token: str = Header(..., alias="X-Auth-Token"),
+) -> dict[str, Any]:
+    """Show an inference rule."""
+    validate_token_header(x_auth_token)
+    return _role_inference_body(prior_role_id, implied_role_id)
+
+
+@router.head("/v3/roles/{prior_role_id}/implies/{implied_role_id}")
+async def check_implied_role(
+    prior_role_id: str,
+    implied_role_id: str,
+    x_auth_token: str = Header(..., alias="X-Auth-Token"),
+) -> Response:
+    """Check an inference rule. Keystone answers 204, not 200, "for API
+    contract reasons"."""
+    validate_token_header(x_auth_token)
+    _role_inference_body(prior_role_id, implied_role_id)
+    return Response(status_code=204)
+
+
+@router.delete("/v3/roles/{prior_role_id}/implies/{implied_role_id}")
+async def delete_implied_role(
+    prior_role_id: str,
+    implied_role_id: str,
+    x_auth_token: str = Header(..., alias="X-Auth-Token"),
+) -> Response:
+    """Remove an inference rule."""
+    validate_token_header(x_auth_token)
+    if not db.delete_implied_role(prior_role_id, implied_role_id):
+        raise HTTPException(
+            status_code=404, detail=f"{prior_role_id} does not imply {implied_role_id}."
+        )
+    return Response(status_code=204)
+
+
+@router.get("/v3/role_inferences")
+async def list_role_inferences(
+    x_auth_token: str = Header(..., alias="X-Auth-Token"),
+) -> dict[str, Any]:
+    """List every inference rule, one entry per prior role, with no
+    top-level links, as Keystone does."""
+    validate_token_header(x_auth_token)
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for rule in db.list_implied_roles():
+        implied = db.get_role(rule.implied_role_id)
+        if implied is not None:
+            grouped.setdefault(rule.prior_role_id, []).append(_role_ref(implied))
+    inferences = []
+    for prior_role_id, implies in grouped.items():
+        prior = db.get_role(prior_role_id)
+        if prior is not None:
+            inferences.append({"prior_role": _role_ref(prior), "implies": implies})
+    return {"role_inferences": inferences}
 
 
 # Role assignment endpoints - Projects
@@ -1264,20 +1476,48 @@ async def list_role_assignments(
     role_id: str | None = Query(None, alias="role.id"),
     scope_project_id: str | None = Query(None, alias="scope.project.id"),
     scope_domain_id: str | None = Query(None, alias="scope.domain.id"),
+    effective: str | None = None,
+    include_names: str | None = None,
 ) -> dict[str, Any]:
-    """List all role assignments."""
+    """List role assignments.
+
+    ``effective`` expands group grants into their members and adds implied
+    roles; ``include_names`` adds user, group, role, project and domain names.
+    Both are flags, true for any value but ``0`` (Keystone's
+    ``query_filter_is_true``).
+    """
     validate_token_header(x_auth_token)
 
-    assignments = db.list_role_assignments(
-        user_id=user_id,
-        group_id=group_id,
-        role_id=role_id,
-        project_id=scope_project_id,
-        domain_id=scope_domain_id,
-    )
+    if _query_flag(effective):
+        if group_id:
+            # Keystone: "Combining effective and group filter will always
+            # result in an empty list."
+            raise HTTPException(
+                status_code=400,
+                detail="Combining effective and group filter will always result in an empty list.",
+            )
+        entities = db.list_effective_role_assignments(
+            user_id=user_id,
+            project_id=scope_project_id,
+            domain_id=scope_domain_id,
+            role_id=role_id,
+        )
+    else:
+        entities = [
+            a.as_entity()
+            for a in db.list_role_assignments(
+                user_id=user_id,
+                group_id=group_id,
+                role_id=role_id,
+                project_id=scope_project_id,
+                domain_id=scope_domain_id,
+            )
+        ]
+    if _query_flag(include_names):
+        entities = db.add_names_to_role_assignments(entities)
 
     return {
-        "role_assignments": [a.to_dict() for a in assignments],
+        "role_assignments": [format_role_assignment(e) for e in entities],
         "links": {"self": "/v3/role_assignments", "previous": None, "next": None},
     }
 
@@ -2233,38 +2473,65 @@ def _resolve_mapped_domain(user_spec: dict[str, Any], provider: Any) -> str:
     return provider.domain_id or "default"
 
 
-def _resolve_mapped_user(user_spec: dict[str, Any], domain_id: str) -> Any:
-    """Resolve the mapped identity to a concrete user.
+def _resolve_mapped_user(
+    user_spec: dict[str, Any], domain_id: str, idp_id: str, protocol_id: str
+) -> Any:
+    """Resolve the mapped identity to a concrete user, as Keystone's mapped
+    auth plugin does (``keystone/auth/plugins/mapped.py``).
 
-    ``type: local`` (the default in this emulator, and what an agent that
-    pre-creates accounts relies on) requires the user to already exist: if the
-    mapping names someone unknown, that is an authentication failure, not a
-    silent account creation. ``type: ephemeral`` synthesizes a user record that
-    is stored so later lookups and role assignments have something to point at,
-    but it is not backed by a password.
+    The user's ``type`` defaults to ``ephemeral``, as in Keystone's
+    ``RuleProcessor.normalize_user``.
+
+    ``local`` requires a Keystone user that already exists, found by the
+    mapped ``id``, or by ``name`` in the mapped domain: a mapping naming
+    someone unknown is an authentication failure, not an account creation.
+
+    ``ephemeral`` is Keystone federation proper. The federated identity's
+    unique ID is the mapped ``id``, or the ``name`` when there is none,
+    URL-quoted (``validate_and_prepare_federated_user``: ``alice@example.org``
+    becomes ``alice%40example.org``). The user holding that identity at this
+    identity provider and protocol is used, whether pre-provisioned through
+    ``POST /v3/users`` with ``federated`` or shadowed by an earlier login;
+    otherwise a shadow user is created with Keystone's derived ID (see
+    ``Database.shadow_federated_user``).
     """
     name = user_spec.get("name")
     user_id = user_spec.get("id")
+    user_type = user_spec.get("type") or "ephemeral"
 
-    if user_id:
-        existing = db.get_user(str(user_id))
+    if user_type not in ("ephemeral", "local"):
+        raise HTTPException(status_code=400, detail=f"User type {user_type} not supported")
+
+    if user_type == "local":
+        if user_id:
+            existing = db.get_user(str(user_id))
+            if existing is not None:
+                return existing
+            raise HTTPException(status_code=401, detail="Mapped user does not exist")
+        if not name:
+            raise HTTPException(status_code=401, detail="Mapping produced no user name")
+        existing = db.get_user_by_name(str(name), domain_id)
         if existing is not None:
             return existing
-        raise HTTPException(status_code=401, detail="Mapped user does not exist")
+        raise HTTPException(
+            status_code=401,
+            detail=f"Mapped user {name!r} does not exist in domain {domain_id!r}",
+        )
 
-    if not name:
-        raise HTTPException(status_code=401, detail="Mapping produced no user name")
-
-    existing = db.get_user_by_name(str(name), domain_id)
-    if existing is not None:
-        return existing
-
-    if user_spec.get("type", "local") == "ephemeral":
-        return db.create_user(name=str(name), domain_id=domain_id, email=user_spec.get("email", ""))
-
-    raise HTTPException(
-        status_code=401,
-        detail=f"Mapped user {name!r} does not exist in domain {domain_id!r}",
+    if not user_id and not name:
+        raise HTTPException(
+            status_code=401,
+            detail="Could not map user while setting ephemeral user identity.",
+        )
+    display_name = str(name or user_id)
+    unique_id = quote(str(user_id or name))
+    return db.shadow_federated_user(
+        idp_id=idp_id,
+        protocol_id=protocol_id,
+        unique_id=unique_id,
+        display_name=display_name,
+        domain_id=domain_id,
+        email=user_spec.get("email") or None,
     )
 
 
@@ -2317,21 +2584,43 @@ def _apply_mapped_projects(projects: list[dict[str, Any]], user_id: str, domain_
 
 
 def _scopable_projects(token: Any) -> list[Any]:
-    """Projects the token's user actually holds a role assignment on.
+    """Projects the token's user holds an effective role on.
 
-    Both direct assignments and assignments inherited through group membership
-    count, which is what makes a mapping that only grants groups still yield a
-    scopable project.
+    Direct assignments, those held through group membership (stored, or mapped
+    onto a federated token) and implied roles all count, which is what makes a
+    mapping that only grants groups still yield a scopable project.
     """
-    assignments = db.list_role_assignments(user_id=token.user_id)
-    project_ids = {a.project_id for a in assignments if a.project_id}
-    for group_id in getattr(token, "groups", []) or []:
-        for assignment in db.list_role_assignments(group_id=group_id):
-            if assignment.project_id:
-                project_ids.add(assignment.project_id)
+    return db.list_projects_for_user(token.user_id, list(getattr(token, "groups", []) or []))
 
-    projects = [db.get_project(project_id) for project_id in sorted(project_ids)]
-    return [project for project in projects if project]
+
+def _scopable_domains(token: Any) -> list[Any]:
+    """Domains the token's user holds an effective domain-scoped role on."""
+    return db.list_domains_for_user(token.user_id, list(getattr(token, "groups", []) or []))
+
+
+@router.get("/v3/auth/projects")
+async def list_auth_projects(
+    x_auth_token: str = Header(..., alias="X-Auth-Token"),
+) -> dict[str, Any]:
+    """List the projects the token's user can scope to (Horizon's project
+    list, ``openstack project list --my-projects``)."""
+    token = validate_token_header(x_auth_token)
+    return {
+        "projects": [project.to_dict() for project in _scopable_projects(token)],
+        "links": {"self": "/v3/auth/projects", "previous": None, "next": None},
+    }
+
+
+@router.get("/v3/auth/domains")
+async def list_auth_domains(
+    x_auth_token: str = Header(..., alias="X-Auth-Token"),
+) -> dict[str, Any]:
+    """List the domains the token's user can scope to."""
+    token = validate_token_header(x_auth_token)
+    return {
+        "domains": [domain.to_dict() for domain in _scopable_domains(token)],
+        "links": {"self": "/v3/auth/domains", "previous": None, "next": None},
+    }
 
 
 # Federation protocols
@@ -2470,14 +2759,14 @@ async def federated_auth(
 
     user_spec = mapped["user"]
     domain_id = _resolve_mapped_domain(user_spec, provider)
-    user = _resolve_mapped_user(user_spec, domain_id)
+    user = _resolve_mapped_user(user_spec, domain_id, idp_id, protocol_id)
     group_ids = _resolve_mapped_groups(mapped["groups"], domain_id)
     _apply_mapped_projects(mapped["projects"], user.id, domain_id)
 
     token = db.create_token(
         user_name=user.name,
         user_id=user.id,
-        domain_id=domain_id,
+        domain_id=user.domain_id,
         base_url=str(request.base_url).rstrip("/"),
         unscoped=True,
         methods=[protocol_id],
@@ -2494,20 +2783,17 @@ async def federated_auth(
 async def list_federated_projects(
     x_auth_token: str = Header(..., alias="X-Auth-Token"),
 ) -> dict[str, Any]:
-    """List the projects the federated token's user may scope to."""
-    token = validate_token_header(x_auth_token)
-    return {"projects": [project.to_dict() for project in _scopable_projects(token)]}
+    """Deprecated alias of ``GET /v3/auth/projects``."""
+    return await list_auth_projects(x_auth_token)
 
 
 @router.get("/v3/OS-FEDERATION/domains")
 async def list_federated_domains(
     x_auth_token: str = Header(..., alias="X-Auth-Token"),
 ) -> dict[str, Any]:
-    """List the domains the federated token's user may scope to."""
-    token = validate_token_header(x_auth_token)
-    domain_ids = {project.domain_id for project in _scopable_projects(token)}
-    domains = [db.get_domain(domain_id) for domain_id in domain_ids]
-    return {"domains": [domain.to_dict() for domain in domains if domain]}
+    """Deprecated alias of ``GET /v3/auth/domains``: domains the user holds a
+    role on, not the domains of their projects."""
+    return await list_auth_domains(x_auth_token)
 
 
 # Service providers
