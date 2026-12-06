@@ -103,6 +103,37 @@ _FORMAT_TO_CONTENT_TYPE = {
 }
 
 
+#: Swift's default and maximum listing length (``CONTAINER_LISTING_LIMIT``,
+#: ``ACCOUNT_LISTING_LIMIT`` in swift/common/constraints.py).
+LISTING_LIMIT = 10000
+
+
+def _paginate(
+    items: list[Any],
+    prefix: str | None,
+    marker: str | None,
+    end_marker: str | None,
+    limit: int | None,
+) -> list[Any]:
+    """Page a listing as Swift does: by name, after ``marker``, before
+    ``end_marker``, at most ``limit`` (412 above the maximum).
+
+    Clients page by passing the last name they received as ``marker``; a
+    listing that ignored it sent the same page back forever (openstacksdk
+    aborts with "Endless pagination loop detected").
+    """
+    if limit is not None and limit > LISTING_LIMIT:
+        raise HTTPException(status_code=412, detail=f"Maximum limit is {LISTING_LIMIT}")
+    items = sorted(items, key=lambda item: item.name)
+    if prefix:
+        items = [item for item in items if item.name.startswith(prefix)]
+    if marker:
+        items = [item for item in items if item.name > marker]
+    if end_marker:
+        items = [item for item in items if item.name < end_marker]
+    return items[: LISTING_LIMIT if limit is None else limit]
+
+
 def _listing_content_type(request: Request, format_param: str | None) -> str:
     """Pick the listing format, mirroring Swift's ``get_listing_content_type``.
 
@@ -180,13 +211,17 @@ async def get_account(
     account: str,
     request: Request,
     format: str | None = Query(None),
+    prefix: str | None = Query(None),
+    marker: str | None = Query(None),
+    end_marker: str | None = Query(None),
+    limit: int | None = Query(None, ge=0),
     x_auth_token: str | None = Header(None, alias="X-Auth-Token"),
 ) -> Response:
     """List the containers in an account."""
     token = get_token_or_raise(x_auth_token)
     authorize_account(token, account)
 
-    containers = db.list_swift_containers(account)
+    containers = _paginate(db.list_swift_containers(account), prefix, marker, end_marker, limit)
     headers = _account_headers(account)
 
     if _listing_content_type(request, format) != "application/json":
@@ -263,6 +298,9 @@ async def get_container(
     request: Request,
     format: str | None = Query(None),
     prefix: str | None = Query(None),
+    marker: str | None = Query(None),
+    end_marker: str | None = Query(None),
+    limit: int | None = Query(None, ge=0),
     x_auth_token: str | None = Header(None, alias="X-Auth-Token"),
 ) -> Response:
     """List the objects in a container."""
@@ -270,7 +308,9 @@ async def get_container(
     authorize_account(token, account)
 
     headers = _container_headers(account, container)
-    objects = db.list_swift_objects(account, container, prefix=prefix)
+    objects = _paginate(
+        db.list_swift_objects(account, container, prefix=prefix), None, marker, end_marker, limit
+    )
 
     if _listing_content_type(request, format) != "application/json":
         headers["Content-Type"] = "text/plain; charset=utf-8"
