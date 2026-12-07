@@ -92,6 +92,24 @@ class TestAccount:
         assert listing[0]["count"] == 1
         assert listing[0]["bytes"] == 5
 
+    def test_listings_page_by_marker(self, client, reseller):
+        """Clients page with the last name as marker; the next page must move
+        on, or openstacksdk aborts with an endless pagination loop."""
+        for name in ("c", "a", "b"):
+            client.put(f"/v1/{ACCOUNT}/{name}", headers=reseller)
+        for name in ("c", "a", "b"):
+            client.put(f"/v1/{ACCOUNT}/a/{name}.txt", headers=reseller, content=b"x")
+
+        def names(path):
+            return [item["name"] for item in client.get(path, headers=reseller).json()]
+
+        assert names(f"/v1/{ACCOUNT}?format=json&limit=2") == ["a", "b"]
+        assert names(f"/v1/{ACCOUNT}?format=json&limit=2&marker=b") == ["c"]
+        assert names(f"/v1/{ACCOUNT}?format=json&end_marker=c") == ["a", "b"]
+        assert names(f"/v1/{ACCOUNT}/a?format=json&marker=a.txt") == ["b.txt", "c.txt"]
+        response = client.get(f"/v1/{ACCOUNT}?format=json&limit=10001", headers=reseller)
+        assert response.status_code == 412
+
     def test_empty_text_listing_is_204(self, client, reseller):
         response = client.get(f"/v1/{ACCOUNT}", headers=reseller)
         assert response.status_code == 204

@@ -134,7 +134,8 @@ class TestFederatedAccess:
         auth_ref = conn.session.auth.get_auth_ref(conn.session)
 
         assert auth_ref.project_id == preset.id
-        assert auth_ref.role_names == ["member"]
+        # member implies reader (admin -> manager -> member -> reader).
+        assert auth_ref.role_names == ["member", "reader"]
         conn.close()
 
     def test_group_membership_also_grants_the_tenant(self, emulator_servers, preset):

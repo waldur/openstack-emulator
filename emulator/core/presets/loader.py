@@ -426,6 +426,11 @@ class PresetLoader:
                     if user:
                         count += 1
 
+        # Standalone users after projects, whose roles they may hold.
+        for standalone_cfg in config.users:
+            if self._create_standalone_user(standalone_cfg, result):
+                count += 1
+
         # Groups come last: their role assignments reference projects created
         # above, and their members reference users created with them.
         for group_cfg in config.groups:
@@ -433,6 +438,55 @@ class PresetLoader:
                 count += 1
 
         result.resources_created["keystone"] = count
+
+    def _create_standalone_user(self, cfg: Any, result: PresetResult) -> Any | None:
+        """Create a user declared under ``keystone.users``.
+
+        Its ``federated`` identities are stored as given, without checking the
+        identity provider exists: the federation section is applied after this
+        one. Like Keystone, the stored ``unique_id`` must be the URL-quoted form
+        a login maps to (``alice%40example.org`` for ``alice@example.org``).
+        """
+        if cfg.name in self._resource_map["users"]:
+            return self.db.get_user(self._resource_map["users"][cfg.name])
+        try:
+            domain = self.db.get_domain_by_name(cfg.domain)
+            domain_id = domain.id if domain else cfg.domain
+            federated = [
+                {
+                    "idp_id": identity.idp_id,
+                    "protocol_id": protocol.protocol_id,
+                    "unique_id": protocol.unique_id,
+                    "display_name": cfg.name,
+                }
+                for identity in cfg.federated
+                for protocol in identity.protocols
+            ]
+            user = self.db.create_user(
+                name=cfg.name,
+                domain_id=domain_id,
+                password=cfg.password,
+                email=cfg.email,
+                enabled=cfg.enabled,
+                user_id=cfg.id,
+                federated=federated,
+            )
+            self._resource_map["users"][cfg.name] = user.id
+            for role_cfg in cfg.roles:
+                project_id = self._resource_map["projects"].get(role_cfg.project)
+                role = self.db.get_role_by_name(role_cfg.role)
+                if project_id is None or role is None:
+                    result.errors.append(
+                        f"User '{cfg.name}': unknown project '{role_cfg.project}' "
+                        f"or role '{role_cfg.role}'"
+                    )
+                    continue
+                self.db.assign_role_to_user_on_project(role.id, user.id, project_id)
+            logger.info(f"Created user: {cfg.name} ({user.id})")
+            return user
+        except Exception as e:
+            result.errors.append(f"Failed to create user '{cfg.name}': {e}")
+            return None
 
     def _create_group(self, cfg: Any, result: PresetResult) -> Any | None:
         """Create a group, its memberships and its role assignments."""

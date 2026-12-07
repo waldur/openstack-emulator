@@ -207,6 +207,48 @@ class GroupConfig(BaseModel):
     role_assignments: list[dict[str, str]] = Field(default_factory=list)
 
 
+class FederatedProtocolConfig(BaseModel):
+    """One protocol of a user's federated identity."""
+
+    protocol_id: str
+    unique_id: str
+
+
+class FederatedIdentityConfig(BaseModel):
+    """A user's identity at one identity provider, as Keystone's ``federated``
+    user attribute holds it."""
+
+    idp_id: str
+    protocols: list[FederatedProtocolConfig] = Field(min_length=1)
+
+
+class UserRoleConfig(BaseModel):
+    """A project role held by a standalone user."""
+
+    project: str
+    role: str
+
+
+class KeystoneUserConfig(BaseModel):
+    """A user declared on its own rather than under a project.
+
+    Can stand in for a domain-specific identity backend whose Keystone user IDs
+    are fixed (``id``), or for a user pre-provisioned for federated login
+    (``federated``).
+    """
+
+    name: str
+    #: Fixed Keystone user ID; a random one when unset.
+    id: str | None = None
+    #: Domain name (or ID) the user lives in.
+    domain: str = "default"
+    password: str = ""
+    email: str = ""
+    enabled: bool = True
+    federated: list[FederatedIdentityConfig] = Field(default_factory=list)
+    roles: list[UserRoleConfig] = Field(default_factory=list)
+
+
 class KeystoneConfig(BaseModel):
     """Configuration for Keystone resources."""
 
@@ -214,6 +256,7 @@ class KeystoneConfig(BaseModel):
     roles: list[str] = Field(default_factory=list)
     groups: list[GroupConfig] = Field(default_factory=list)
     projects: list[ProjectConfig] = Field(default_factory=list)
+    users: list[KeystoneUserConfig] = Field(default_factory=list)
 
 
 class VolumeTypeConfig(BaseModel):

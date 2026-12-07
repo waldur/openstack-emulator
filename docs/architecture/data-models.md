@@ -71,9 +71,16 @@ class User:
     email: str = ""
     created_at: datetime
     updated_at: datetime
+    # One {"idp_id", "protocol_id", "unique_id", "display_name"} row per
+    # federated identity, like Keystone's federated_user table
+    federated: list[dict[str, str]] = []
 ```
 
 Note: `default_project_id` is a convenience for token scoping, not ownership. Users access projects via role assignments.
+
+`federated` is set on users pre-provisioned with Keystone's `federated` attribute
+and on shadow users created at an `ephemeral` federated login, whose ID is
+`sha256(domain_id + "user" + unique_id)`. See [federation.md](../federation.md#federated-users).
 
 ### Role & RoleAssignment
 
@@ -102,6 +109,16 @@ A role assignment connects:
 - **Who**: a user OR a group
 - **What**: a role (admin, member, reader)
 - **Where**: a project OR a domain scope
+
+```python
+@dataclass
+class ImpliedRole:
+    prior_role_id: str  # Holding this role...
+    implied_role_id: str  # ...also grants this one
+```
+
+Bootstrap data chains `admin` → `manager` → `member` → `reader`. Tokens and
+`role_assignments?effective` include implied roles; plain grant listings do not.
 
 ### Token
 

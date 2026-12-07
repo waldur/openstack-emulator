@@ -744,9 +744,31 @@ class User:
     email: str = ""
     created_at: datetime = field(default_factory=datetime.utcnow)
     updated_at: datetime = field(default_factory=datetime.utcnow)
+    #: Federated identities, one ``{"idp_id", "protocol_id", "unique_id",
+    #: "display_name"}`` row each, as Keystone's ``federated_user`` table holds
+    #: them. Set on pre-provisioned users (``POST /v3/users`` with ``federated``)
+    #: and on shadow users created at a federated login.
+    federated: list[dict[str, str]] = field(default_factory=list)
 
-    def to_dict(self) -> dict[str, Any]:
-        """Convert to API response format."""
+    def federated_objects(self) -> list[dict[str, Any]]:
+        """The ``federated`` attribute as Keystone returns it: grouped by IdP.
+
+        Mirrors ``federated_objects_to_list`` in
+        ``keystone/identity/shadow_backends/base.py``.
+        """
+        grouped: dict[str, list[dict[str, str]]] = {}
+        for row in self.federated:
+            grouped.setdefault(row["idp_id"], []).append(
+                {"protocol_id": row["protocol_id"], "unique_id": row["unique_id"]}
+            )
+        return [{"idp_id": idp_id, "protocols": protocols} for idp_id, protocols in grouped.items()]
+
+    def to_dict(self, include_federated: bool = False) -> dict[str, Any]:
+        """Convert to API response format.
+
+        Keystone adds ``federated`` only on ``GET /v3/users/{id}``, and only when
+        the user has federated objects; list entries never carry it.
+        """
         result: dict[str, Any] = {
             "id": self.id,
             "name": self.name,
@@ -758,6 +780,8 @@ class User:
         }
         if self.default_project_id:
             result["default_project_id"] = self.default_project_id
+        if include_federated and self.federated:
+            result["federated"] = self.federated_objects()
         return result
 
 
@@ -794,21 +818,128 @@ class RoleAssignment:
     domain_id: str | None = None
     inherited: bool = False
 
+    def as_entity(self) -> dict[str, Any]:
+        """The assignment as Keystone's assignment driver returns it.
+
+        Effective listings add an ``indirect`` dict to copies of these; see
+        :func:`format_role_assignment`.
+        """
+        entity: dict[str, Any] = {"role_id": self.role_id}
+        if self.user_id:
+            entity["user_id"] = self.user_id
+        if self.group_id:
+            entity["group_id"] = self.group_id
+        if self.project_id:
+            entity["project_id"] = self.project_id
+        elif self.domain_id:
+            entity["domain_id"] = self.domain_id
+        if self.inherited:
+            entity["inherited_to_projects"] = "projects"
+        return entity
+
     def to_dict(self) -> dict[str, Any]:
         """Convert to API response format."""
-        result: dict[str, Any] = {
-            "role": {"id": self.role_id},
-            "links": {"assignment": "/v3/role_assignments"},
-        }
-        if self.user_id:
-            result["user"] = {"id": self.user_id}
-        if self.group_id:
-            result["group"] = {"id": self.group_id}
-        if self.project_id:
-            result["scope"] = {"project": {"id": self.project_id}}
-        elif self.domain_id:
-            result["scope"] = {"domain": {"id": self.domain_id}}
-        return result
+        return format_role_assignment(self.as_entity())
+
+
+def format_role_assignment(entity: dict[str, Any]) -> dict[str, Any]:
+    """Format an assignment entity for the API, as Keystone does.
+
+    A port of ``RoleAssignmentsResource._format_entity`` in
+    ``keystone/api/role_assignments.py``, quirks included:
+
+    * an assignment a user holds through a group carries ``user`` only, a
+      ``links.membership`` to the group membership, and an assignment link
+      through ``/groups/{group_id}``;
+    * an implied role keeps the implied role in ``role`` but ends the
+      assignment link with the *prior* role, and its ``links.prior_role`` names
+      the two the other way round (``/prior_role/{implied}/implies/{prior}``),
+      a path that is not a real route.
+
+    Links are relative here, like every other link the emulator returns.
+    Name keys (``user_name``, ``project_domain_name``…) are present only when
+    the listing was asked for ``include_names``.
+    """
+    formatted: dict[str, Any] = {"links": {}}
+    indirect = entity.get("indirect", {})
+    inherited = bool(entity.get("inherited_to_projects"))
+    link = ""
+
+    if "project_id" in entity:
+        project: dict[str, Any] = {"id": entity["project_id"]}
+        if "project_name" in entity:
+            project["name"] = entity["project_name"]
+            project["domain"] = {
+                "id": entity["project_domain_id"],
+                "name": entity["project_domain_name"],
+            }
+        formatted["scope"] = {"project": project}
+        if "domain_id" in indirect:
+            inherited = True
+            link = f"/domains/{indirect['domain_id']}"
+        elif "project_id" in indirect:
+            inherited = True
+            link = f"/projects/{indirect['project_id']}"
+        else:
+            link = f"/projects/{entity['project_id']}"
+    elif "domain_id" in entity:
+        domain: dict[str, Any] = {"id": entity["domain_id"]}
+        if "domain_name" in entity:
+            domain["name"] = entity["domain_name"]
+        formatted["scope"] = {"domain": domain}
+        link = f"/domains/{entity['domain_id']}"
+
+    if "user_id" in entity:
+        user: dict[str, Any] = {"id": entity["user_id"]}
+        if "user_name" in entity:
+            user["name"] = entity["user_name"]
+            user["domain"] = {"id": entity["user_domain_id"], "name": entity["user_domain_name"]}
+        formatted["user"] = user
+        if "group_id" in indirect:
+            formatted["links"]["membership"] = (
+                f"/v3/groups/{indirect['group_id']}/users/{entity['user_id']}"
+            )
+            link += f"/groups/{indirect['group_id']}"
+        else:
+            link += f"/users/{entity['user_id']}"
+    elif "group_id" in entity:
+        group: dict[str, Any] = {"id": entity["group_id"]}
+        if "group_name" in entity:
+            group["name"] = entity["group_name"]
+            group["domain"] = {"id": entity["group_domain_id"], "name": entity["group_domain_name"]}
+        formatted["group"] = group
+        link += f"/groups/{entity['group_id']}"
+
+    role: dict[str, Any] = {"id": entity["role_id"]}
+    if "role_name" in entity:
+        role["name"] = entity["role_name"]
+        if "role_domain_id" in entity and "role_domain_name" in entity:
+            role["domain"] = {"id": entity["role_domain_id"], "name": entity["role_domain_name"]}
+    formatted["role"] = role
+
+    prior_role_link = ""
+    if "role_id" in indirect:
+        link += f"/roles/{indirect['role_id']}"
+        prior_role_link = f"/v3/prior_role/{entity['role_id']}/implies/{indirect['role_id']}"
+    else:
+        link += f"/roles/{entity['role_id']}"
+
+    if inherited:
+        formatted.setdefault("scope", {})["OS-INHERIT:inherited_to"] = "projects"
+        link = f"/OS-INHERIT{link}/inherited_to_projects"
+
+    formatted["links"]["assignment"] = f"/v3{link}"
+    if prior_role_link:
+        formatted["links"]["prior_role"] = prior_role_link
+    return formatted
+
+
+@dataclass
+class ImpliedRole:
+    """A role inference rule: holding ``prior_role_id`` also grants ``implied_role_id``."""
+
+    prior_role_id: str = ""
+    implied_role_id: str = ""
 
 
 @dataclass
