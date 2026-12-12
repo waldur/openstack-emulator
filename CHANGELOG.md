@@ -4,6 +4,36 @@ All notable changes to openstack-emulator will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.7.0] - 2026-12-12
+
+### Added
+- Let presets reproduce a cloud whose object IDs a client already holds: every object a preset creates takes an optional `id`, and references accept a name or an ID
+- Let presets declare flavors, unbound ports with fixed IPs, floating IP addresses and ports, project quotas (including per-volume-type keys), servers that boot from a volume, and volumes made from an image
+- Let presets declare RBAC policies sharing networks (as shared or external) and security groups, provider network attributes, MTU, host routes, security group rules with IDs and forward or self references, allowed address pairs, port security, router interfaces on ports and static routes, and SLAAC ports reproduced through their MAC
+- Add the `advanced-networking` built-in preset
+- Add `POST /api/resource-presets/load/inline` on the status UI to load a preset sent in the request into a running emulator, optionally after a reset to a fresh cloud, behind an admin token
+- Add `Database.reset()`, which returns the emulator to a fresh start and keeps deployment settings
+- Emulate Keystone federated users, implied roles and effective role assignments
+- Add Nova rescue and unrescue, Cinder `os-retype`, Placement `GET /allocations/{consumer}` and writable provider traits
+- Read the requested Nova microversion from `OpenStack-API-Version` or `X-OpenStack-Nova-API-Version`, and echo it in the response headers
+
+### Changed
+- Embed the flavor in Nova server details from microversion 2.47, as the server got it, and carry a server `description` from 2.19
+- Place a server in its server group from the `os:scheduler_hints` (or `OS-SCH-HNT:scheduler_hints`) group hint, and remove it when the server is deleted
+- Report `os-extended-volumes:volumes_attached` in Nova server details
+- Compute key fingerprints as Nova does (MD5 of the decoded key); refuse malformed keys with 400 and a taken key name with 409
+- Match any of the values of a Neutron list filter given more than once
+- Derive Placement allocations and usages from each provider's servers: stopped servers keep their allocation, and DISK_GB is root + ephemeral + swap, without the root disk for a server booted from a volume
+- Page Swift listings by marker, end_marker and limit, as Swift does
+- Replace the truncated SSH keys of the `development` and `production` presets with real public keys
+
+### Fixed
+- Fix security group names resolving across projects in presets, so each project keeps its own `default` group
+- Fix floating IPs in presets never being associated with their server, and `bootable: true` on preset volumes being ignored
+- Fix preset volume attachments being recorded on the Cinder side only
+- Fix creating a project, user, flavor or other object with a taken ID silently replacing the existing one
+- Remove the never-mounted presets router in `emulator/api/presets.py`
+
 ## [0.6.4] - 2026-11-12
 
 ### Added
