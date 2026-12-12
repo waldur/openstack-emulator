@@ -187,7 +187,10 @@ class TestFixedIds:
         server = openstack_connection.compute.get_server("instance-web-001")
 
         assert server.name == "web-01"
-        assert server.flavor.id == "flavor-small-001"
+        # openstacksdk asks for the newest microversion; from 2.47 Nova embeds
+        # the flavor by name and size rather than by ID.
+        assert server.flavor["original_name"] == "m1.small"
+        assert server.flavor["vcpus"] == 1
         assert not dict(server.image or {}).get("id")  # Nova sends "" for a volume boot
         assert sorted(sg["name"] for sg in server.security_groups) == ["default", "web"]
         port = openstack_connection.network.get_port("port-web-001")
