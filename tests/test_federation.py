@@ -380,7 +380,7 @@ class TestFederatedScoping:
                 }
             },
         )
-        assert response.status_code == 200
+        assert response.status_code == 201
         body = response.json()["token"]
         assert body["user"]["id"] == user.id
         assert body["project"]["id"] == project.id
@@ -570,7 +570,7 @@ class TestFederatedRescopePrivilege:
             },
         )
 
-        assert response.status_code == 200
+        assert response.status_code == 201
         # Only that project's role, plus the role it implies.
         assert [r["name"] for r in response.json()["token"]["roles"]] == ["member", "reader"]
         from emulator.core.simple_auth import validate_token_simple

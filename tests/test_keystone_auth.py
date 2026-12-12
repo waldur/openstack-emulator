@@ -51,7 +51,7 @@ class TestTokenPrivilege:
 
     def test_admin_project_token_is_privileged(self, client):
         response = _password_auth(client, "admin", project_name="admin")
-        assert response.status_code == 200
+        assert response.status_code == 201
         info = validate_token_simple(response.headers["X-Subject-Token"])
         assert info.is_admin is True
 
@@ -59,7 +59,7 @@ class TestTokenPrivilege:
         project = grant_scope(project_name="tenant-a", user_name="alice")
 
         response = _password_auth(client, "alice", project_id=project.id)
-        assert response.status_code == 200
+        assert response.status_code == 201
         info = validate_token_simple(response.headers["X-Subject-Token"])
         assert info.is_admin is False
 
@@ -70,7 +70,7 @@ class TestTokenPrivilege:
         db.assign_role_to_user_on_project(role.id, user.id, project.id)
 
         response = _password_auth(client, "bob", project_id=project.id)
-        assert response.status_code == 200
+        assert response.status_code == 201
         info = validate_token_simple(response.headers["X-Subject-Token"])
         assert info.is_admin is True
 
@@ -104,7 +104,7 @@ class TestTokenRescoping:
                 }
             },
         )
-        assert response.status_code == 200
+        assert response.status_code == 201
         assert response.json()["token"]["user"]["id"] == user.id
         assert response.json()["token"]["methods"] == ["token"]
 
@@ -137,7 +137,7 @@ class TestApplicationCredentialAuth:
                 }
             },
         )
-        assert response.status_code == 200
+        assert response.status_code == 201
         body = response.json()["token"]
         assert body["project"]["id"] == project.id
         assert body["user"]["id"] == user.id
@@ -159,7 +159,7 @@ class TestApplicationCredentialAuth:
                 }
             },
         )
-        assert response.status_code == 200
+        assert response.status_code == 201
         assert response.json()["token"]["project"]["id"] == project.id
         assert validate_token_simple(response.headers["X-Subject-Token"]).is_admin is False
 
@@ -240,7 +240,7 @@ class TestScopeRequiresAssignment:
 
         response = _password_auth(client, "dana", project_id=project.id)
 
-        assert response.status_code == 200
+        assert response.status_code == 201
         assert [r["name"] for r in response.json()["token"]["roles"]] == ["member"]
 
     def test_a_group_assignment_is_enough(self, client):
@@ -254,7 +254,7 @@ class TestScopeRequiresAssignment:
 
         response = _password_auth(client, "gina", project_id=project.id)
 
-        assert response.status_code == 200
+        assert response.status_code == 201
         assert [r["name"] for r in response.json()["token"]["roles"]] == ["member"]
 
     def test_an_unscoped_token_needs_no_assignment(self, client):

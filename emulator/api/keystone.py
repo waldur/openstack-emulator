@@ -346,7 +346,7 @@ def _resolve_domain_id(domain_spec: dict[str, Any] | None) -> str:
 
 
 # Authentication endpoints
-@router.post("/v3/auth/tokens")
+@router.post("/v3/auth/tokens", status_code=201)
 async def create_token(body: AuthBody, request: Request, response: Response) -> dict[str, Any]:
     """Create a new authentication token.
 
