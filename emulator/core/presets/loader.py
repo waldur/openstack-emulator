@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -9,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml  # type: ignore[import-untyped]
 
-from emulator.core.models import ContainerFormat, DiskFormat, ImageVisibility
+from emulator.core.models import CinderQuota, ContainerFormat, DiskFormat, ImageVisibility
 from emulator.core.presets.schema import (
     CinderConfig,
     FloatingIPConfig,
@@ -86,6 +87,9 @@ class PresetLoader:
         # Servers booting from a volume, attached once Cinder has created it:
         # (server ID, server name, volume name or ID).
         self._boot_volumes: list[tuple[str, str, str]] = []
+        # Project quotas, set once the volume types their keys may name exist:
+        # (project ID, project name, quotas).
+        self._pending_quotas: list[tuple[str, str, dict[str, int]]] = []
 
     def list_available_presets(self) -> list[dict[str, str]]:
         """List all available built-in presets.
@@ -201,6 +205,7 @@ class PresetLoader:
         for key in self._resource_map:
             self._resource_map[key] = {}
         self._boot_volumes = []
+        self._pending_quotas = []
 
         # Build initial resource map from existing resources
         self._build_existing_resource_map()
@@ -221,6 +226,10 @@ class PresetLoader:
 
             # 5. Cinder resources (volumes, snapshots)
             self._apply_cinder(config.cinder, result)
+
+            # Project quotas, now that the volume types exist
+            for project_id, project_name, quotas in self._pending_quotas:
+                self._apply_quotas(project_id, project_name, quotas, result)
 
             # 6. Floating IPs, now that their ports and servers exist
             self._apply_floating_ips(config.neutron, result)
@@ -278,6 +287,11 @@ class PresetLoader:
         # Images
         for image in self.db.list_glance_images():
             self._resource_map["images"][image.name] = image.id
+
+        # Ports (named ones: Nova's and the floating IPs' own ports have no name)
+        for port in self.db.list_ports():
+            if port.name:
+                self._resource_map["ports"][port.name] = port.id
 
         # Load balancers
         for lb in self.db.list_load_balancers():
@@ -585,12 +599,14 @@ class PresetLoader:
         """Create a project from config."""
         # Skip if already exists
         if cfg.name in self._resource_map["projects"]:
+            project_id = self._resource_map["projects"][cfg.name]
+            if self._id_conflict("Project", cfg.name, project_id, cfg.id, result):
+                return None
             logger.debug(f"Project '{cfg.name}' already exists, skipping")
-            return self.db.get_project(self._resource_map["projects"][cfg.name])
+            self._pending_quotas.append((project_id, cfg.name, cfg.quotas))
+            return self.db.get_project(project_id)
 
         try:
-            if cfg.id and self.db.get_project(cfg.id) is not None:
-                raise ValueError(f"a project with ID {cfg.id} already exists")
             domain = self.db.get_domain_by_name(cfg.domain)
             project = self.db.create_project(
                 name=cfg.name,
@@ -601,7 +617,8 @@ class PresetLoader:
             )
             self._resource_map["projects"][cfg.name] = project.id
             logger.info(f"Created project: {cfg.name} ({project.id})")
-            self._apply_quotas(project.id, cfg.name, cfg.quotas, result)
+            # Applied after Cinder, whose per-volume-type keys name the types.
+            self._pending_quotas.append((project.id, cfg.name, cfg.quotas))
             return project
         except Exception as e:
             result.errors.append(f"Failed to create project '{cfg.name}': {e}")
@@ -623,12 +640,13 @@ class PresetLoader:
         """
         # Skip if already exists
         if cfg.name in self._resource_map["users"]:
+            user_id = self._resource_map["users"][cfg.name]
+            if self._id_conflict("User", cfg.name, user_id, cfg.id, result):
+                return None
             logger.debug(f"User '{cfg.name}' already exists, skipping")
-            return self.db.get_user(self._resource_map["users"][cfg.name])
+            return self.db.get_user(user_id)
 
         try:
-            if cfg.id and self.db.get_user(cfg.id) is not None:
-                raise ValueError(f"a user with ID {cfg.id} already exists")
             user = self.db.create_user(
                 name=cfg.name,
                 password=cfg.password,
@@ -652,42 +670,84 @@ class PresetLoader:
             result.errors.append(f"Failed to create user '{cfg.name}': {e}")
             return None
 
-    # Which service owns each quota key a preset may set.
-    _NOVA_QUOTAS = frozenset({"instances", "cores", "ram", "key_pairs", "server_groups"})
-    _CINDER_QUOTAS = frozenset({"volumes", "gigabytes", "snapshots", "backups"})
+    # Which service owns each quota key a preset may set: the limits the
+    # emulator's quota sets carry, by their OpenStack names.
+    _NOVA_QUOTAS = frozenset(
+        {
+            "instances",
+            "cores",
+            "ram",
+            "metadata_items",
+            "injected_files",
+            "injected_file_content_bytes",
+            "injected_file_path_bytes",
+            "key_pairs",
+            "server_groups",
+            "server_group_members",
+        }
+    )
+    _CINDER_QUOTAS = frozenset(
+        {
+            "volumes",
+            "gigabytes",
+            "snapshots",
+            "per_volume_gigabytes",
+            "backups",
+            "backup_gigabytes",
+            "groups",
+        }
+    )
     _NEUTRON_QUOTAS = frozenset(
         {
             "network",
             "subnet",
+            "subnetpool",
             "port",
             "router",
             "floatingip",
             "security_group",
             "security_group_rule",
+            "rbac_policy",
         }
     )
 
     def _apply_quotas(
         self, project_id: str, project_name: str, quotas: dict[str, int], result: PresetResult
     ) -> None:
-        """Set a project's quota limits, each through the service that owns it."""
-        unknown = sorted(
-            set(quotas) - self._NOVA_QUOTAS - self._CINDER_QUOTAS - self._NEUTRON_QUOTAS
-        )
+        """Set a project's quota limits, each through the service that owns it.
+
+        Cinder's per-volume-type keys (``gigabytes_<type>``, ``volumes_<type>``,
+        ``snapshots_<type>``) are accepted for the volume types that exist.
+        """
+        type_names = {vt.name for vt in self.db.list_volume_types()}
+        per_type = {
+            key: value
+            for key, value in quotas.items()
+            if any(
+                key == f"{metric}_{name}"
+                for metric in CinderQuota.PER_TYPE_METRICS
+                for name in type_names
+            )
+        }
+        known = self._NOVA_QUOTAS | self._CINDER_QUOTAS | self._NEUTRON_QUOTAS
+        unknown = sorted(set(quotas) - known - set(per_type))
         if unknown:
             result.errors.append(f"Project '{project_name}': unknown quota keys {unknown}")
         nova = {k: v for k, v in quotas.items() if k in self._NOVA_QUOTAS}
-        cinder = {k: v for k, v in quotas.items() if k in self._CINDER_QUOTAS}
         neutron = {k: v for k, v in quotas.items() if k in self._NEUTRON_QUOTAS}
         if nova:
             self.db.update_nova_quota(project_id, **nova)
-        if cinder:
+        if any(k in self._CINDER_QUOTAS for k in quotas) or per_type:
             self.db.update_cinder_quota(
                 project_id,
-                volumes=cinder.get("volumes"),
-                gigabytes=cinder.get("gigabytes"),
-                snapshots=cinder.get("snapshots"),
-                backups=cinder.get("backups"),
+                volumes=quotas.get("volumes"),
+                gigabytes=quotas.get("gigabytes"),
+                snapshots=quotas.get("snapshots"),
+                per_volume_gigabytes=quotas.get("per_volume_gigabytes"),
+                backups=quotas.get("backups"),
+                backup_gigabytes=quotas.get("backup_gigabytes"),
+                groups=quotas.get("groups"),
+                per_type=per_type or None,
             )
         if neutron:
             self.db.update_neutron_quota(project_id, **neutron)
@@ -1000,7 +1060,7 @@ class PresetLoader:
 
     def _create_floating_ip(self, cfg: FloatingIPConfig, result: PresetResult) -> Any | None:
         """Create a floating IP, and associate it with a port or a server's first port."""
-        label = cfg.address or cfg.id or cfg.floating_network
+        label = cfg.id or cfg.address or cfg.floating_network
         if cfg.id and self.db.get_floating_ip(cfg.id) is not None:
             logger.debug(f"Floating IP {label} already exists, skipping")
             return self.db.get_floating_ip(cfg.id)
@@ -1011,6 +1071,39 @@ class PresetLoader:
         if not network_id:
             result.errors.append(f"Floating IP: network '{cfg.floating_network}' not found")
             return None
+
+        if cfg.address:
+            taken = [
+                f
+                for f in self.db.list_floating_ips(floating_network_id=network_id)
+                if f.floating_ip_address == cfg.address
+            ]
+            if taken:
+                if cfg.id is None or taken[0].id == cfg.id:
+                    logger.debug(f"Floating IP {cfg.address} already exists, skipping")
+                    return taken[0]
+                result.errors.append(
+                    f"Floating IP {label}: address {cfg.address} is held by {taken[0].id}"
+                )
+                return None
+            network = self.db.get_network(network_id)
+            cidrs = (
+                [
+                    subnet.cidr
+                    for subnet in (self.db.get_subnet(sid) for sid in network.subnets)
+                    if subnet is not None
+                ]
+                if network
+                else []
+            )
+            if not any(
+                ipaddress.ip_address(cfg.address) in ipaddress.ip_network(cidr) for cidr in cidrs
+            ):
+                result.errors.append(
+                    f"Floating IP {label}: address {cfg.address} is in no subnet of "
+                    f"'{cfg.floating_network}'"
+                )
+                return None
 
         port_id = None
         if cfg.port:
@@ -1078,21 +1171,28 @@ class PresetLoader:
         A preset mirroring a cloud gives those names other IDs and sizes, and
         two flavors sharing a name would make every lookup by name ambiguous.
         """
-        if cfg.id and self.db.get_flavor(cfg.id) is not None:
+        by_id = self.db.get_flavor(cfg.id) if cfg.id else None
+        if by_id is not None and by_id.name == cfg.name:
             logger.debug(f"Flavor '{cfg.name}' ({cfg.id}) already exists, skipping")
-            return self.db.get_flavor(cfg.id)
-        for existing in self.db.list_flavors():
-            if existing.name != cfg.name:
-                continue
-            if cfg.id is None:
-                logger.debug(f"Flavor '{cfg.name}' already exists, skipping")
-                return existing
-            if any(server.flavor_id == existing.id for server in self.db.list_servers()):
+            return by_id
+        same_name = [f for f in self.db.list_flavors() if f.name == cfg.name]
+        if cfg.id is None and same_name:
+            logger.debug(f"Flavor '{cfg.name}' already exists, skipping")
+            return same_name[0]
+
+        # Whatever holds the name, or the ID under another name (mirrored clouds
+        # often number their flavors 1, 2, ... like the defaults), gives way,
+        # unless a server uses it.
+        in_the_way = same_name + ([by_id] if by_id is not None else [])
+        used = {server.flavor_id for server in self.db.list_servers()}
+        for existing in in_the_way:
+            if existing.id in used:
                 result.errors.append(
-                    f"Flavor '{cfg.name}' already exists with ID {existing.id}, "
-                    f"which a server uses, not {cfg.id}"
+                    f"Flavor '{cfg.name}' ({cfg.id}): flavor '{existing.name}' "
+                    f"({existing.id}) is in the way and a server uses it"
                 )
                 return None
+        for existing in in_the_way:
             self.db.delete_flavor(existing.id)
         try:
             flavor = self.db.create_flavor(
@@ -1186,7 +1286,9 @@ class PresetLoader:
             sg_id = self._resolve_security_group_id(sg_name, project_id)
             if sg_id:
                 security_groups.append({"name": sg_name})
-        if not security_groups:
+        # Only for a server on declared ports alone: groups the server holds
+        # also go onto the ports Nova creates for its networks.
+        if not security_groups and not cfg.network and not cfg.networks:
             for port_sg_id in port_sg_ids:
                 sg = self.db.get_security_group(port_sg_id)
                 if sg is not None:
@@ -1227,13 +1329,16 @@ class PresetLoader:
             if existing_type is not None:
                 # Like flavors: the emulator's own types (``ssd`` among them)
                 # give way to the preset's when no volume uses them yet.
-                in_use = any(v.volume_type == existing_type.name for v in self.db.list_volumes())
+                # Volumes record their type by name or, when created by ID, by ID.
+                in_use = any(
+                    v.volume_type in (existing_type.name, existing_type.id)
+                    for v in self.db.list_volumes()
+                )
                 if vtype_cfg.id is None or vtype_cfg.id == existing_type.id or in_use:
                     self._id_conflict(
                         "Volume type", vtype_cfg.name, existing_type.id, vtype_cfg.id, result
                     )
                     continue
-                self.db.delete_volume_type(existing_type.id)
             try:
                 vtype = self.db.create_volume_type(
                     name=vtype_cfg.name,
@@ -1245,6 +1350,10 @@ class PresetLoader:
             except Exception as e:
                 result.errors.append(f"Failed to create volume type '{vtype_cfg.name}': {e}")
                 continue
+            # The old type goes only once the new one exists, so a failed
+            # create leaves the cloud as it was.
+            if existing_type is not None:
+                self.db.delete_volume_type(existing_type.id)
             self._resource_map["volume_types"][vtype_cfg.name] = vtype.id
             count += 1
 
@@ -1315,11 +1424,16 @@ class PresetLoader:
             return None
 
     def _attach(self, volume_id: str, server_id: str, project_id: str, device: str) -> None:
-        """Attach a volume as the attach API does: on both the Nova and the Cinder side."""
-        self.db.attach_volume_to_server(server_id=server_id, volume_id=volume_id, device=device)
-        self.db.attach_volume(
+        """Attach a volume as the attach API does: on both the Nova and the Cinder side.
+
+        Cinder goes first and refuses a volume already in use, so a failure
+        leaves no one-sided attachment behind.
+        """
+        if not self.db.attach_volume(
             volume_id=volume_id, server_id=server_id, project_id=project_id, device=device
-        )
+        ):
+            raise ValueError(f"volume {volume_id} cannot be attached (already in use?)")
+        self.db.attach_volume_to_server(server_id=server_id, volume_id=volume_id, device=device)
 
     def _attach_boot_volume(
         self, server_id: str, server_name: str, volume_ref: str, result: PresetResult

@@ -413,10 +413,12 @@ cinder:
 What the fields do:
 
 - **`quotas`** on a project sets its limits by their OpenStack names, across
-  Nova (`instances`, `cores`, `ram`, `key_pairs`, `server_groups`), Cinder
-  (`volumes`, `gigabytes`, `snapshots`, `backups`) and Neutron (`network`,
-  `subnet`, `port`, `router`, `floatingip`, `security_group`,
-  `security_group_rule`).
+  Nova (`instances`, `cores`, `ram`, `key_pairs`, `server_groups`, …), Cinder
+  (`volumes`, `gigabytes`, `snapshots`, `per_volume_gigabytes`, `backups`, …,
+  and per volume type: `gigabytes_ssd`, `volumes_ssd`, `snapshots_ssd`) and
+  Neutron (`network`, `subnet`, `port`, `router`, `floatingip`,
+  `security_group`, `security_group_rule`, …). An unknown key fails the row.
+  Quotas are set after the volume types exist, and again on every reload.
 - **`ports`** are created before servers with the fixed IPs and security
   groups given. A server lists them under `ports` and binds them, as
   `--nic port-id=` does. When the server names no security groups of its own,
@@ -435,6 +437,33 @@ What the fields do:
   name.
 - **Security group names** are looked up within the project, so every project
   can have its own `default`.
+
+### Loading a preset into a running emulator
+
+The status UI service (port 10000) loads a preset sent in the request, so a
+client can seed an emulator that is already running with a cloud it describes
+itself:
+
+```bash
+TOKEN=$(openstack token issue -f value -c id)   # an admin token
+curl -X POST http://localhost:10000/api/resource-presets/load/inline \
+  -H "X-Auth-Token: $TOKEN" -H "Content-Type: application/json" \
+  -d '{"reset": true, "config": {"name": "mirror", "nova": {"servers": []}}}'
+```
+
+- `config` is the preset, in the same shape as a preset file, as JSON.
+- `reset: true` first returns the emulator to a fresh start: every object is
+  removed, and the defaults (admin project and user, standard flavors, volume
+  types, external network) come back. Deployment settings such as
+  `--port-offset` stay. Every token is revoked, the caller's included, so
+  clients authenticate again. With `--persist-db`, the empty state is saved.
+- It needs an admin token: a Keystone token in `X-Auth-Token`, or the status
+  UI's session cookie.
+- A row that fails makes the response a 400 that lists the errors and what was
+  created, since the cloud then does not match the preset.
+
+`GET /api/resource-presets` and `POST /api/resource-presets/{name}` list and
+load the built-in presets the same way.
 
 A load fails a row, naming it, when its ID is taken by another object, when
 an object of the same name already exists under another ID, or when a

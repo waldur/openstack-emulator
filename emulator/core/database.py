@@ -343,6 +343,14 @@ class Database:
         self._load_degraded = False
         self._backup_done = False
 
+        self._init_state()
+
+        # Load persisted data if enabled
+        if self.persist_path:
+            self.load()
+
+    def _init_state(self) -> None:
+        """Create every collection empty, then seed the defaults a fresh cloud has."""
         # Storage dictionaries - Nova
         self._servers: dict[str, Server] = {}
         self._flavors: dict[str, Flavor] = {}
@@ -488,9 +496,18 @@ class Database:
         self._init_keystone_extensions()
         self._init_default_resource_providers()
 
-        # Load persisted data if enabled
-        if self.persist_path:
-            self.load()
+    def reset(self) -> None:
+        """Return to the state of a fresh start: every object gone, defaults back.
+
+        Deployment settings (port offset, persistence path, action timing) stay.
+        Tokens go with the rest, so clients authenticate again, as they would
+        after a real cloud was rebuilt. With persistence on, the empty state is
+        saved, so a restart does not bring the old objects back.
+        """
+        with self._lock:
+            self._init_state()
+            if self.persist_path:
+                self.save()
 
     def _init_default_flavors(self) -> None:
         """Create default flavors matching standard OpenStack flavors."""
@@ -1756,7 +1773,7 @@ class Database:
     ) -> Flavor:
         """Create a new flavor."""
         with self._lock:
-            fid = flavor_id or str(uuid4())
+            fid = self._claim_id(self._flavors, flavor_id, "flavor")
             flavor = Flavor(
                 id=fid,
                 name=name,
@@ -2590,7 +2607,7 @@ class Database:
     ) -> Project:
         """Create a new project."""
         with self._lock:
-            pid = project_id or str(uuid4())
+            pid = self._claim_id(self._projects, project_id, "project")
             project = Project(
                 id=pid,
                 name=name,
@@ -2745,7 +2762,7 @@ class Database:
         with self._lock:
             import hashlib
 
-            uid = user_id or str(uuid4())
+            uid = self._claim_id(self._users, user_id, "user")
             password_hash = hashlib.sha256(password.encode()).hexdigest() if password else ""
             user = User(
                 id=uid,

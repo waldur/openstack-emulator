@@ -686,7 +686,7 @@ def _server_view(server: Server) -> dict[str, Any]:
     # Nova always reports the attached volumes; clients read a server's disks
     # from here rather than asking Cinder.
     result["os-extended-volumes:volumes_attached"] = [
-        {"id": attachment.volume_id, "delete_on_termination": False}
+        {"id": attachment.volume_id, "delete_on_termination": attachment.delete_on_termination}
         for attachment in db.list_server_volume_attachments(server.id)
     ]
     if db.list_ports(device_id=server.id):
@@ -960,17 +960,21 @@ async def create_flavor(
     get_token_or_raise(x_auth_token)
 
     req = body.flavor
-    flavor = db.create_flavor(
-        name=req.name,
-        vcpus=req.vcpus,
-        ram=req.ram,
-        disk=req.disk,
-        flavor_id=req.id,
-        ephemeral=req.ephemeral,
-        swap=req.swap,
-        is_public=req.is_public,
-        description=req.description or "",
-    )
+    try:
+        flavor = db.create_flavor(
+            name=req.name,
+            vcpus=req.vcpus,
+            ram=req.ram,
+            disk=req.disk,
+            flavor_id=req.id,
+            ephemeral=req.ephemeral,
+            swap=req.swap,
+            is_public=req.is_public,
+            description=req.description or "",
+        )
+    except ValueError as e:
+        # Nova: FlavorIdExists -> 409
+        raise HTTPException(status_code=409, detail=str(e)) from e
 
     return {"flavor": flavor.to_dict(detailed=True)}
 
