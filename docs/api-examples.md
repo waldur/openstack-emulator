@@ -261,7 +261,8 @@ curl -s -X DELETE http://localhost:8774/v2.1/servers/{server_id} \
 
 Server details follow the requested microversion (`OpenStack-API-Version:
 compute 2.87`, `compute latest`, or the older `X-OpenStack-Nova-API-Version`).
-Without one, a request gets 2.1. From 2.47 the flavor is embedded, as it was
+Without one, a request gets 2.1. The response headers echo the version it was
+built for. From 2.47 the flavor is embedded, as it was
 when the server got it, so its sizes survive the flavor's deletion; from 2.19
 servers carry a `description`.
 
@@ -271,7 +272,8 @@ curl -s http://localhost:8774/v2.1/servers/{server_id} \
 # {"original_name": "m1.small", "vcpus": 1, "ram": 2048, "disk": 20,
 #  "ephemeral": 0, "swap": 0, "extra_specs": {}}
 
-# Place a server in a server group (listed in the group's members until deleted)
+# Place a server in a server group (listed in the group's members until deleted);
+# "OS-SCH-HNT:scheduler_hints", which openstacksdk sends, works the same
 curl -s -X POST http://localhost:8774/v2.1/servers \
   -H "X-Auth-Token: $TOKEN" -H "Content-Type: application/json" \
   -d '{"server": {"name": "web-2", "imageRef": "...", "flavorRef": "1"},
@@ -356,10 +358,11 @@ curl -s -X POST http://localhost:8774/v2.1/os-keypairs \
 curl -s -X POST http://localhost:8774/v2.1/os-keypairs \
   -H "X-Auth-Token: $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"keypair": {"name": "my-key", "public_key": "ssh-ed25519 AAAAC3Nza... me@host"}}' | jq
+  -d '{"keypair": {"name": "my-key", "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f me@host"}}' | jq
 # The fingerprint is Nova's: MD5 of the decoded key, as `ssh-keygen -l -E md5`
-# prints it. A malformed key is refused (400), and a name already taken by the
-# user is a conflict (409).
+# prints it. A malformed key (a truncated placeholder like "ssh-rsa AAAA...")
+# is refused (400), and a name already taken by the user is a conflict (409).
+# A preset keypair with such a key fails its row and the load reports it.
 
 # Delete keypair
 curl -s -X DELETE http://localhost:8774/v2.1/os-keypairs/my-key \
@@ -815,10 +818,11 @@ curl -s "http://localhost:8778/resource_providers/$RP_UUID/inventories" \
 curl -s "http://localhost:8778/resource_providers/$RP_UUID/usages" \
   -H "X-Auth-Token: $TOKEN" | jq
 
-# Allocations, by consumer (a Nova server) and by provider. They come from the
-# servers' flavors: a stopped server keeps its allocation, a shelved-offloaded
-# one has none, and one booted from a volume allocates no DISK_GB. An unknown
-# consumer gets empty allocations, as in Placement.
+# Allocations, by consumer (a Nova server) and by provider (the one named like
+# the server's host, else the default). They come from the servers' flavors: a
+# stopped server keeps its allocation, a shelved-offloaded one has none, and
+# DISK_GB is root + ephemeral + swap, without the root disk for a server booted
+# from a volume. An unknown consumer gets empty allocations, as in Placement.
 curl -s "http://localhost:8778/allocations/{server_id}" -H "X-Auth-Token: $TOKEN" | jq
 curl -s "http://localhost:8778/resource_providers/$RP_UUID/allocations" \
   -H "X-Auth-Token: $TOKEN" | jq

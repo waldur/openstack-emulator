@@ -176,10 +176,14 @@ async def set_provider_traits(
     _require_token(x_auth_token)
     traits = body.get("traits")
     generation = body.get("resource_provider_generation")
-    if not isinstance(traits, list) or not isinstance(generation, int):
+    if (
+        not isinstance(traits, list)
+        or not all(isinstance(t, str) and t for t in traits)
+        or not isinstance(generation, int)
+    ):
         raise HTTPException(
             status_code=400,
-            detail="'traits' (a list) and 'resource_provider_generation' are required",
+            detail="'traits' (a list of names) and 'resource_provider_generation' are required",
         )
     try:
         provider = db.set_resource_provider_traits(provider_uuid, traits, generation)

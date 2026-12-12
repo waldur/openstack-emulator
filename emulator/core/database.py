@@ -234,7 +234,6 @@ def ssh_key_fingerprint(public_key: str) -> str:
     """
     import base64
     import binascii
-    import hashlib
 
     parts = public_key.strip().split()
     if len(parts) < 2:
@@ -1428,8 +1427,13 @@ class Database:
             ]
         return addresses
 
-    def _embedded_flavor(self, flavor_id: str) -> dict[str, Any]:
+    def embedded_flavor(self, flavor_id: str) -> dict[str, Any]:
         """A flavor the way Nova embeds it in a server from microversion 2.47."""
+        with self._lock:
+            return self._embedded_flavor(flavor_id)
+
+    def _embedded_flavor(self, flavor_id: str) -> dict[str, Any]:
+        """Like :meth:`embedded_flavor`; caller must hold self._lock."""
         flavor = self._flavors.get(flavor_id)
         if flavor is None:
             return {}
@@ -4255,7 +4259,7 @@ class Database:
                     f"Volume status must be available or in-use, but current status is: "
                     f"{volume.status.value}."
                 )
-            if vtype.name == volume.volume_type:
+            if volume.volume_type in (vtype.name, vtype.id):
                 raise ValueError("New volume type must be different from the volume's own.")
             volume.volume_type = vtype.name
             volume.updated_at = datetime.now(timezone.utc)
@@ -7048,6 +7052,8 @@ class Database:
                 return False
             if server_id not in group.members:
                 group.members.append(server_id)
+            if self.auto_save:
+                self.save()
             return True
 
     def remove_server_from_group(self, server_group_id: str, server_id: str) -> bool:
@@ -7058,6 +7064,8 @@ class Database:
                 return False
             if server_id in group.members:
                 group.members.remove(server_id)
+            if self.auto_save:
+                self.save()
             return True
 
     # ==================== Nova Quota Operations ====================
@@ -8857,7 +8865,9 @@ class Database:
     def _server_allocation(self, server: Server) -> dict[str, int]:
         """What Placement holds for a server: its flavor's VCPU, MEMORY_MB and
         DISK_GB. A stopped server keeps its allocation; a shelved-offloaded one
-        has none; one booted from a volume allocates no local disk.
+        has none. DISK_GB is Nova's ``resources_from_flavor``: root + ephemeral
+        + swap (MiB, rounded up to GiB), without the root disk for a server
+        booted from a volume.
 
         Caller must hold self._lock.
         """
@@ -8866,10 +8876,12 @@ class Database:
         flavor = server.flavor_snapshot or self._embedded_flavor(server.flavor_id)
         if not flavor:
             return {}
+        root = flavor["disk"] if server.image_id else 0
+        swap_gb = -(-flavor.get("swap", 0) // 1024)
         return {
             "VCPU": flavor["vcpus"],
             "MEMORY_MB": flavor["ram"],
-            "DISK_GB": flavor["disk"] if server.image_id else 0,
+            "DISK_GB": root + flavor.get("ephemeral", 0) + swap_gb,
         }
 
     def _provider_of(self, server: Server) -> ResourceProvider:
@@ -8925,10 +8937,13 @@ class Database:
                 )
             provider.traits = sorted(set(traits))
             provider.generation += 1
+            if self.auto_save:
+                self.save()
             return provider
 
-    def _compute_compute_usage(self) -> dict[str, int]:
-        """Sum the servers' allocations; count the running ones.
+    def _compute_compute_usage(self, provider_uuid: str | None = None) -> dict[str, int]:
+        """Sum the servers' allocations, on one provider or all; count the
+        running ones.
 
         Caller must hold self._lock.
         """
@@ -8937,6 +8952,8 @@ class Database:
         disk_gb_used = 0
         running = 0
         for server in self._servers.values():
+            if provider_uuid is not None and self._provider_of(server).uuid != provider_uuid:
+                continue
             if server.status == ServerStatus.ACTIVE:
                 running += 1
             resources = self._server_allocation(server)
@@ -9067,7 +9084,7 @@ class Database:
             provider = self._resource_providers.get(uuid)
             if provider is None:
                 return None
-            usage = self._compute_compute_usage()
+            usage = self._compute_compute_usage(provider.uuid)
             return {
                 "resource_provider_generation": provider.generation,
                 "usages": {
@@ -9090,9 +9107,9 @@ class Database:
         (``(total - reserved) * allocation_ratio``) minus current usage, and emit
         an allocation request only for providers that can currently fit every
         requested resource class and satisfy every required trait. Per the
-        Placement API, ``required`` members may be forbidden traits (``!``-prefixed);
-        emulator providers hold no traits, so a required trait excludes every
-        provider while a forbidden trait is trivially satisfied.
+        Placement API, ``required`` members may be forbidden traits (``!``-prefixed):
+        a provider qualifies when it holds every required trait and none of the
+        forbidden ones.
 
         ``allocation_requests`` is empty when the cloud cannot currently place the
         request; callers (e.g. waldur-mastermind's WAL-9893 pre-flight order check)
@@ -9104,13 +9121,13 @@ class Database:
         allocation_requests: list[dict[str, Any]] = []
         provider_summaries: dict[str, Any] = {}
         with self._lock:
-            usage = self._compute_compute_usage()
-            used_by_class = {
-                "VCPU": usage["vcpus_used"],
-                "MEMORY_MB": usage["memory_mb_used"],
-                "DISK_GB": usage["disk_gb_used"],
-            }
             for provider in self._resource_providers.values():
+                usage = self._compute_compute_usage(provider.uuid)
+                used_by_class = {
+                    "VCPU": usage["vcpus_used"],
+                    "MEMORY_MB": usage["memory_mb_used"],
+                    "DISK_GB": usage["disk_gb_used"],
+                }
                 capacity = {
                     "VCPU": int(
                         (provider.total_vcpus - provider.reserved_vcpus)

@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from emulator.core import microversion
 from emulator.core.database import db
@@ -70,9 +70,12 @@ class ServerCreateBody(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     server: ServerCreateRequest
-    # Nova reads scheduler hints from beside "server"; "group" places the
-    # server in a server group.
-    scheduler_hints: dict[str, Any] | None = Field(None, alias="os:scheduler_hints")
+    # Nova reads scheduler hints from beside "server", under either key
+    # (openstacksdk sends the second); "group" places the server in a group.
+    scheduler_hints: dict[str, Any] | None = Field(
+        None,
+        validation_alias=AliasChoices("os:scheduler_hints", "OS-SCH-HNT:scheduler_hints"),
+    )
 
 
 class ServerUpdateRequest(BaseModel):
@@ -300,8 +303,9 @@ async def list_servers_detail(
         marker=marker,
     )
 
+    version = microversion.requested(request)
     return {
-        "servers": [_server_view(s, microversion.requested(request)) for s in servers],
+        "servers": [_server_view(s, version) for s in servers],
         "servers_links": [],
     }
 
@@ -552,6 +556,9 @@ async def server_action(
 
     elif "rescue" in body:
         rescue = body.get("rescue") or {}
+        if not isinstance(rescue, dict):
+            # Nova's schema: rescue is an object or null
+            raise HTTPException(status_code=400, detail="Invalid input for field/attribute rescue.")
         image_ref = rescue.get("rescue_image_ref")
         if image_ref and db.get_image(image_ref) is None:
             raise HTTPException(status_code=400, detail=f"Image {image_ref} could not be found.")
@@ -751,7 +758,7 @@ def _server_view(server: Server, version: microversion.Version = (2, 1)) -> dict
     if version >= (2, 47):
         # Nova embeds the flavor the server was built or resized with, so its
         # sizes survive the flavor's deletion.
-        result["flavor"] = dict(server.flavor_snapshot) or db._embedded_flavor(server.flavor_id)
+        result["flavor"] = dict(server.flavor_snapshot) or db.embedded_flavor(server.flavor_id)
     if db.list_ports(device_id=server.id):
         groups = [{"name": sg.name or sg.id} for sg in _server_security_groups(server)]
         if groups:

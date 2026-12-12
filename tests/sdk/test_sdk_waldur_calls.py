@@ -430,3 +430,123 @@ def _clean_traits():
     yield
     for provider in db.list_resource_providers():
         provider.traits = []
+
+
+class TestReviewFixes:
+    def test_sdk_scheduler_hints_key_places_the_server(self, openstack_connection: Connection):
+        group = openstack_connection.compute.create_server_group(name="sdk", policies=["affinity"])
+        image = next(openstack_connection.compute.images())
+
+        server = openstack_connection.compute.create_server(
+            name="sdk-member", image_id=image.id, flavor_id="1", scheduler_hints={"group": group.id}
+        )
+
+        assert openstack_connection.compute.get_server_group(group.id).member_ids == [server.id]
+
+    def test_headers_echo_the_version_the_body_was_built_for(self, http, server):
+        plain = http("GET", "nova", f"/v2.1/servers/{server.id}")
+        asked = http("GET", "nova", f"/v2.1/servers/{server.id}", COMPUTE_287)
+
+        assert plain.headers["openstack-api-version"] == "compute 2.1"
+        assert plain.headers["x-openstack-nova-api-version"] == "2.1"
+        assert asked.headers["openstack-api-version"] == "compute 2.87"
+
+    def test_rescue_body_that_is_not_an_object(self, http, server):
+        response = http("POST", "nova", f"/v2.1/servers/{server.id}/action", json={"rescue": "yes"})
+
+        assert response.status_code == 400
+
+    def test_disk_allocation_counts_ephemeral_and_swap(self, http, openstack_connection):
+        flavor = openstack_connection.compute.create_flavor(
+            name="big-disk", ram=1024, vcpus=1, disk=20, ephemeral=10, swap=2048
+        )
+        image = next(openstack_connection.compute.images())
+        local = openstack_connection.compute.create_server(
+            name="local", image_id=image.id, flavor_id=flavor.id
+        )
+        volume = openstack_connection.block_storage.create_volume(size=1)
+        booted = http(
+            "POST",
+            "nova",
+            "/v2.1/servers",
+            json={
+                "server": {
+                    "name": "bfv",
+                    "flavorRef": flavor.id,
+                    "block_device_mapping_v2": [
+                        {
+                            "boot_index": 0,
+                            "uuid": volume.id,
+                            "source_type": "volume",
+                            "destination_type": "volume",
+                        }
+                    ],
+                }
+            },
+        ).json()["server"]["id"]
+
+        def disk(server_id):
+            allocations = http("GET", "placement", f"/allocations/{server_id}").json()[
+                "allocations"
+            ]
+            return next(iter(allocations.values()))["resources"]["DISK_GB"]
+
+        assert disk(local.id) == 32  # 20 root + 10 ephemeral + 2 swap
+        assert disk(booted) == 12  # no local root disk
+
+    def test_usages_are_per_provider(self, http, server):
+        from emulator.core.models import ResourceProvider
+
+        other = ResourceProvider(name="compute-host-2")
+        other.root_provider_uuid = other.uuid
+        db._resource_providers[other.uuid] = other
+        try:
+            usages = http("GET", "placement", f"/resource_providers/{other.uuid}/usages").json()
+            candidates = http("GET", "placement", "/allocation_candidates?resources=VCPU:1").json()[
+                "provider_summaries"
+            ]
+        finally:
+            del db._resource_providers[other.uuid]
+
+        assert usages["usages"] == {"VCPU": 0, "MEMORY_MB": 0, "DISK_GB": 0}
+        assert candidates[other.uuid]["resources"]["VCPU"]["used"] == 0
+
+    def test_traits_must_be_names(self, http):
+        provider = http("GET", "placement", "/resource_providers").json()["resource_providers"][0]
+
+        response = http(
+            "PUT",
+            "placement",
+            f"/resource_providers/{provider['uuid']}/traits",
+            json={
+                "traits": ["CUSTOM_A", 1],
+                "resource_provider_generation": provider["generation"],
+            },
+        )
+
+        assert response.status_code == 400
+
+    def test_retype_to_the_type_given_by_id_at_creation(self, openstack_connection: Connection):
+        storage = openstack_connection.block_storage
+        vtype = storage.create_type(name="by-id")
+        volume = storage.wait_for_status(storage.create_volume(size=1, volume_type=vtype.id))
+
+        with pytest.raises(openstack.exceptions.BadRequestException):
+            storage.retype_volume(volume, "by-id")
+
+    def test_traits_and_group_members_are_persisted(self, tmp_path):
+        from emulator.core.database import Database
+
+        path = tmp_path / "state.json"
+        source = Database(persist_path=str(path), auto_save=True)
+        provider = source.list_resource_providers()[0]
+        source.set_resource_provider_traits(provider.uuid, ["CUSTOM_GPU"], provider.generation)
+        group = source.create_server_group(
+            name="g", policies=["affinity"], project_id="p", user_id="u"
+        )
+        source.add_server_to_group(group.id, "server-1")
+
+        loaded = Database(persist_path=str(path))
+
+        assert loaded.get_resource_provider(provider.uuid).traits == ["CUSTOM_GPU"]
+        assert loaded.get_server_group(group.id).members == ["server-1"]

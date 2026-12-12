@@ -5,6 +5,8 @@ import uuid
 from fastapi import FastAPI, Request, Response
 from starlette.middleware.base import RequestResponseEndpoint
 
+from emulator.core import microversion
+
 
 def add_openstack_headers_middleware(app: FastAPI, service_name: str, api_version: str) -> None:
     """Add OpenStack standard headers to all responses.
@@ -31,8 +33,12 @@ def add_openstack_headers_middleware(app: FastAPI, service_name: str, api_versio
 
         # Service-specific headers
         if service_name == "nova":
+            # Nova echoes the version the response was built for: what the
+            # request asked for, or 2.1. Its service type is "compute".
+            major, minor = microversion.requested(request)
+            response.headers["openstack-api-version"] = f"compute {major}.{minor}"
             response.headers["x-compute-request-id"] = request_id
-            response.headers["x-openstack-nova-api-version"] = api_version
+            response.headers["x-openstack-nova-api-version"] = f"{major}.{minor}"
         elif service_name == "cinder":
             response.headers["x-compute-request-id"] = request_id
 
