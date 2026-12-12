@@ -86,10 +86,10 @@ nova:
   keypairs:
     - name: dev-key
       user: developer
-      public_key: "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC7vbqHcgSHLz... developer@localhost"
+      public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDmsNNHwEtA5QMWq4YRWgfptztKdggzmNkuThigOsOWK developer@localhost"
     - name: admin-key
       user: developer
-      public_key: "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDKzXy3T5b8W... admin@localhost"
+      public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDhq6vUFM8BV3YjHF5aA5737ARPjj2ga/dkS8U9Uw40p admin@localhost"
 
   servers:
     - name: web-server

@@ -262,7 +262,8 @@ class TestNovaServerActions:
 
         # Get original flavor
         original_flavor = openstack_connection.compute.find_flavor("m1.tiny")
-        assert server.flavor["id"] == original_flavor.id
+        # From microversion 2.47 Nova embeds the flavor, named, without its ID.
+        assert server.flavor["original_name"] == original_flavor.name
 
         # Get a different flavor to resize to
         new_flavor = openstack_connection.compute.find_flavor("m1.small")
@@ -287,7 +288,7 @@ class TestNovaServerActions:
 
         # Verify the flavor changed
         server = openstack_connection.compute.get_server(server.id)
-        assert server.flavor["id"] == new_flavor.id
+        assert server.flavor["original_name"] == new_flavor.name
 
     def test_server_resize_and_revert(self, openstack_connection: Connection) -> None:
         """Test resizing a server and reverting the resize."""
@@ -295,7 +296,8 @@ class TestNovaServerActions:
 
         # Get original flavor
         original_flavor = openstack_connection.compute.find_flavor("m1.tiny")
-        assert server.flavor["id"] == original_flavor.id
+        # From microversion 2.47 Nova embeds the flavor, named, without its ID.
+        assert server.flavor["original_name"] == original_flavor.name
 
         # Get a different flavor to resize to
         new_flavor = openstack_connection.compute.find_flavor("m1.small")
@@ -319,7 +321,8 @@ class TestNovaServerActions:
 
         # Verify the flavor is back to original
         server = openstack_connection.compute.get_server(server.id)
-        assert server.flavor["id"] == original_flavor.id
+        # From microversion 2.47 Nova embeds the flavor, named, without its ID.
+        assert server.flavor["original_name"] == original_flavor.name
 
     def test_server_resize_from_shutoff(self, openstack_connection: Connection) -> None:
         """Test resizing a server that is in SHUTOFF state."""

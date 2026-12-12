@@ -432,6 +432,19 @@ async def volume_action(
             raise HTTPException(status_code=400, detail="Volume cannot be extended")
         return Response(status_code=202)
 
+    # Handle os-retype
+    if "os-retype" in body:
+        new_type = (body["os-retype"] or {}).get("new_type")
+        if not new_type:
+            raise HTTPException(status_code=400, detail="New volume type must be specified.")
+        try:
+            db.retype_volume(volume_id, str(new_type), project_id=scope)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return Response(status_code=202)
+
     # Handle os-attach
     if "os-attach" in body:
         attach_data = body["os-attach"]

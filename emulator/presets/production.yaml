@@ -206,13 +206,13 @@ nova:
   keypairs:
     - name: web-deploy-key
       user: web-admin
-      public_key: "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC... web-deploy@example.com"
+      public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICvprZfQqJ/D3vohXEMgLxFfh3ggFs2Lmsdoc5coxvrZ web-deploy@example.com"
     - name: dba-key
       user: dba
-      public_key: "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQD... dba@example.com"
+      public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJOXuI7U1dzhk9MmmlydHCz7vOYlYytl+eD7m7wrDW2O dba@example.com"
     - name: monitoring-key
       user: monitor-user
-      public_key: "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQE... monitor@example.com"
+      public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMw09uLfK695sQRQ43ZqdPixLNwDPWCqQnBapMO3UKEe monitor@example.com"
 
   servers:
     # Web tier - frontend
