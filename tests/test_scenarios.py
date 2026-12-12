@@ -68,7 +68,7 @@ def auth_token(nova_client: TestClient) -> str:
             }
         },
     )
-    assert response.status_code == 200
+    assert response.status_code == 201
     return str(response.headers["X-Subject-Token"])
 
 

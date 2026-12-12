@@ -63,7 +63,7 @@ class TestDomainByName:
     def test_login_succeeds(self, client, seeded):
         response = auth(client, password_body({"name": DOMAIN}, {"name": DOMAIN}))
 
-        assert response.status_code == 200, response.text
+        assert response.status_code == 201, response.text
 
     def test_token_names_the_right_user(self, client, seeded):
         _, _, user = seeded
@@ -90,7 +90,7 @@ class TestDomainByName:
 
         response = auth(client, password_body({"id": domain.id}, {"id": domain.id}))
 
-        assert response.status_code == 200
+        assert response.status_code == 201
         assert response.json()["token"]["project"]["id"] == project.id
 
 
@@ -126,4 +126,4 @@ class TestDefaultDomainUnaffected:
             },
         )
 
-        assert response.status_code == 200
+        assert response.status_code == 201

@@ -92,7 +92,7 @@ class TestTokens:
                 }
             },
         )
-        assert response.status_code == 200
+        assert response.status_code == 201
         assert "X-Subject-Token" in response.headers
         data = response.json()
         assert "token" in data
@@ -829,7 +829,7 @@ class TestScopePrivilege:
         response = self._authenticate(
             client, {"project": {"name": "admin", "domain": {"id": "default"}}}, user="admin"
         )
-        assert response.status_code == 200
+        assert response.status_code == 201
         assert validate_token_simple(response.headers["X-Subject-Token"]).is_admin is True
 
     def test_unscoped_request_keeps_the_admin_default(self, client):
@@ -852,7 +852,7 @@ class TestScopePrivilege:
         project = grant_scope(project_name="tenant-a", user_name="alice")
 
         response = self._authenticate(client, {"project": {"id": project.id}})
-        assert response.status_code == 200
+        assert response.status_code == 201
         info = validate_token_simple(response.headers["X-Subject-Token"])
         assert info.project_name == "tenant-a"
         assert info.is_admin is False
