@@ -226,6 +226,27 @@ def multicast_rejection_reason(value: str) -> str | None:
     return None
 
 
+def ssh_key_fingerprint(public_key: str) -> str:
+    """Nova's legacy MD5 fingerprint: of the base64-decoded key blob, as
+    ``ssh-keygen -l -E md5`` prints it, colon-separated.
+
+    Raises ValueError for a key that is not ``<type> <base64> [comment]``.
+    """
+    import base64
+    import binascii
+    import hashlib
+
+    parts = public_key.strip().split()
+    if len(parts) < 2:
+        raise ValueError("Keypair data is invalid")
+    try:
+        blob = base64.b64decode(parts[1].encode("ascii"), validate=True)
+    except (binascii.Error, UnicodeEncodeError) as exc:
+        raise ValueError("Keypair data is invalid") from exc
+    digest = hashlib.md5(blob).hexdigest()  # noqa: S324 - the format Nova uses
+    return ":".join(digest[i : i + 2] for i in range(0, len(digest), 2))
+
+
 def default_resource_id(name: str) -> str:
     """Return the stable id of a seeded default resource.
 
@@ -293,6 +314,8 @@ SERVER_ACTION_RULES: dict[str, tuple[set[ServerStatus], tuple[TaskState | None, 
     ),
     "confirmresize": ({ServerStatus.VERIFY_RESIZE}, _NO_TASK, "confirmResize"),
     "revertresize": ({ServerStatus.VERIFY_RESIZE}, _NO_TASK, "revertResize"),
+    "rescue": ({_ACTIVE, _STOPPED, ServerStatus.ERROR}, _NO_TASK, "rescue"),
+    "unrescue": ({ServerStatus.RESCUE}, _NO_TASK, "unrescue"),
 }
 
 # Actions that take time, with the task states Nova steps through and the
@@ -320,6 +343,9 @@ SETTLED_SERVER_ACTIONS: dict[str, tuple[ServerStatus, PowerState]] = {
     "resume": (_ACTIVE, PowerState.RUNNING),
     "shelve": (ServerStatus.SHELVED, PowerState.SHUTDOWN),
     "unshelve": (_ACTIVE, PowerState.RUNNING),
+    # A rescued server runs from the rescue image with its own disk attached.
+    "rescue": (ServerStatus.RESCUE, PowerState.RUNNING),
+    "unrescue": (_ACTIVE, PowerState.RUNNING),
 }
 
 
@@ -1196,6 +1222,7 @@ class Database:
         availability_zone: str = "nova",
         networks: list[dict[str, Any]] | None = None,
         config_drive: bool | None = None,
+        description: str | None = None,
     ) -> Server:
         """Create a new server."""
         with self._lock:
@@ -1218,6 +1245,8 @@ class Database:
                 config_drive="True" if config_drive else "",
                 admin_pass=str(uuid4())[:12],
                 progress=0,
+                flavor_snapshot=self._embedded_flavor(flavor_id),
+                description=description,
             )
 
             # Bind the requested networks/ports for real. Nova allocates a port
@@ -1399,6 +1428,21 @@ class Database:
             ]
         return addresses
 
+    def _embedded_flavor(self, flavor_id: str) -> dict[str, Any]:
+        """A flavor the way Nova embeds it in a server from microversion 2.47."""
+        flavor = self._flavors.get(flavor_id)
+        if flavor is None:
+            return {}
+        return {
+            "original_name": flavor.name,
+            "vcpus": flavor.vcpus,
+            "ram": flavor.ram,
+            "disk": flavor.disk,
+            "ephemeral": flavor.ephemeral,
+            "swap": flavor.swap,
+            "extra_specs": dict(flavor.extra_specs),
+        }
+
     def _generate_mac(self) -> str:
         """Generate a random MAC address."""
         import random
@@ -1472,14 +1516,21 @@ class Database:
             return servers
 
     def update_server(
-        self, server_id: str, name: str | None = None, metadata: dict[str, str] | None = None
+        self,
+        server_id: str,
+        name: str | None = None,
+        metadata: dict[str, str] | None = None,
+        description: str | None = None,
+        clear_description: bool = False,
     ) -> Server | None:
-        """Update a server."""
+        """Update a server. ``clear_description`` sets the description to null."""
         with self._lock:
             server = self._servers.get(server_id)
             if server:
                 if name:
                     server.name = name
+                if description is not None or clear_description:
+                    server.description = description
                 if metadata is not None:
                     server.metadata = metadata
                 server.updated = datetime.now(timezone.utc)
@@ -1504,6 +1555,9 @@ class Database:
                 server.terminated_at = datetime.now(timezone.utc)
                 server.updated = datetime.now(timezone.utc)
                 del self._servers[server_id]
+                for group in self._server_groups.values():
+                    if server_id in group.members:
+                        group.members.remove(server_id)
                 for interface in self._server_network_interfaces.pop(server_id, []):
                     self._release_interface_port(interface, server_id)
                 self._detach_server_volumes(server_id)
@@ -1588,6 +1642,7 @@ class Database:
             # confirmResize or revertResize: the rule above admits only VERIFY_RESIZE
             if action_lower == "revertresize" and server.original_flavor_id:
                 server.flavor_id = server.original_flavor_id
+                server.flavor_snapshot = self._embedded_flavor(server.flavor_id)
             # Restore to pre-resize status (ACTIVE or SHUTOFF)
             if server.pre_resize_status == ServerStatus.SHUTOFF:
                 server.status = ServerStatus.SHUTOFF
@@ -1645,6 +1700,7 @@ class Database:
 
             # Update to new flavor
             server.flavor_id = flavor_id
+            server.flavor_snapshot = self._embedded_flavor(flavor_id)
 
             # Transition to VERIFY_RESIZE (skipping RESIZE state for simplicity)
             server.status = ServerStatus.VERIFY_RESIZE
@@ -1834,14 +1890,9 @@ class Database:
     ) -> Keypair:
         """Create a new keypair."""
         with self._lock:
-            import hashlib
-
             # Generate fingerprint from public key or create placeholder
             if public_key:
-                fingerprint = hashlib.md5(public_key.encode()).hexdigest()
-                fingerprint = ":".join(
-                    fingerprint[i : i + 2] for i in range(0, len(fingerprint), 2)
-                )
+                fingerprint = ssh_key_fingerprint(public_key)
             else:
                 # Generate a new keypair (simplified for emulator)
                 public_key = f"ssh-rsa AAAA...emulated-key... {name}"
@@ -4183,6 +4234,34 @@ class Database:
                         self.save()
                     return True
             return False
+
+    def retype_volume(self, volume_id: str, new_type: str, project_id: str | None = None) -> Volume:
+        """Change a volume's type, as Cinder's ``os-retype`` does.
+
+        ``new_type`` is a type name or ID. Raises LookupError for an unknown
+        type and ValueError for a volume in a state Cinder refuses or a retype
+        to the type it already has. Per-type quota usage follows the volume,
+        since it is counted from each volume's type.
+        """
+        with self._lock:
+            volume = self.get_volume(volume_id, project_id=project_id)
+            if volume is None:
+                raise LookupError(f"Volume {volume_id} could not be found.")
+            vtype = self._volume_types.get(new_type) or self.get_volume_type_by_name(new_type)
+            if vtype is None:
+                raise LookupError(f"Volume type {new_type} could not be found.")
+            if volume.status not in (VolumeStatus.AVAILABLE, VolumeStatus.IN_USE):
+                raise ValueError(
+                    f"Volume status must be available or in-use, but current status is: "
+                    f"{volume.status.value}."
+                )
+            if vtype.name == volume.volume_type:
+                raise ValueError("New volume type must be different from the volume's own.")
+            volume.volume_type = vtype.name
+            volume.updated_at = datetime.now(timezone.utc)
+            if self.auto_save:
+                self.save()
+            return volume
 
     def set_volume_bootable(
         self, volume_id: str, bootable: bool, project_id: str | None = None
@@ -8775,8 +8854,81 @@ class Database:
             self._l7rules.clear()
             self._next_lb_vip = 1
 
+    def _server_allocation(self, server: Server) -> dict[str, int]:
+        """What Placement holds for a server: its flavor's VCPU, MEMORY_MB and
+        DISK_GB. A stopped server keeps its allocation; a shelved-offloaded one
+        has none; one booted from a volume allocates no local disk.
+
+        Caller must hold self._lock.
+        """
+        if server.status in (ServerStatus.SHELVED_OFFLOADED, ServerStatus.DELETED):
+            return {}
+        flavor = server.flavor_snapshot or self._embedded_flavor(server.flavor_id)
+        if not flavor:
+            return {}
+        return {
+            "VCPU": flavor["vcpus"],
+            "MEMORY_MB": flavor["ram"],
+            "DISK_GB": flavor["disk"] if server.image_id else 0,
+        }
+
+    def _provider_of(self, server: Server) -> ResourceProvider:
+        """The resource provider a server's allocation is against: the one
+        named like its host, else the default. Caller must hold self._lock."""
+        for provider in self._resource_providers.values():
+            if provider.name == server.host:
+                return provider
+        return self._get_default_resource_provider_locked()
+
+    def get_consumer_allocations(self, consumer_uuid: str) -> dict[str, Any]:
+        """Placement ``GET /allocations/{consumer_uuid}``: by provider; empty
+        for a consumer Placement doesn't know, as Placement answers."""
+        with self._lock:
+            server = self._servers.get(consumer_uuid)
+            resources = self._server_allocation(server) if server else {}
+            if not server or not resources:
+                return {"allocations": {}}
+            provider = self._provider_of(server)
+            return {
+                "allocations": {
+                    provider.uuid: {"resources": resources, "generation": provider.generation}
+                },
+                "project_id": server.tenant_id,
+                "user_id": server.user_id,
+            }
+
+    def get_provider_allocations(self, uuid: str) -> dict[str, Any] | None:
+        """Placement ``GET /resource_providers/{uuid}/allocations``: by consumer."""
+        with self._lock:
+            provider = self._resource_providers.get(uuid)
+            if provider is None:
+                return None
+            allocations = {}
+            for server in self._servers.values():
+                resources = self._server_allocation(server)
+                if resources and self._provider_of(server).uuid == uuid:
+                    allocations[server.id] = {"resources": resources}
+            return {"allocations": allocations, "resource_provider_generation": provider.generation}
+
+    def set_resource_provider_traits(
+        self, uuid: str, traits: list[str], generation: int
+    ) -> ResourceProvider | None:
+        """Replace a provider's traits. Raises ValueError on a stale generation,
+        which Placement answers with 409."""
+        with self._lock:
+            provider = self._resource_providers.get(uuid)
+            if provider is None:
+                return None
+            if generation != provider.generation:
+                raise ValueError(
+                    f"resource provider generation conflict: {generation} != {provider.generation}"
+                )
+            provider.traits = sorted(set(traits))
+            provider.generation += 1
+            return provider
+
     def _compute_compute_usage(self) -> dict[str, int]:
-        """Sum VCPU/RAM/DISK consumption across running servers.
+        """Sum the servers' allocations; count the running ones.
 
         Caller must hold self._lock.
         """
@@ -8785,14 +8937,12 @@ class Database:
         disk_gb_used = 0
         running = 0
         for server in self._servers.values():
-            if server.status != ServerStatus.ACTIVE:
-                continue
-            running += 1
-            flavor = self._flavors.get(server.flavor_id)
-            if flavor:
-                vcpus_used += flavor.vcpus
-                memory_mb_used += flavor.ram
-                disk_gb_used += flavor.disk
+            if server.status == ServerStatus.ACTIVE:
+                running += 1
+            resources = self._server_allocation(server)
+            vcpus_used += resources.get("VCPU", 0)
+            memory_mb_used += resources.get("MEMORY_MB", 0)
+            disk_gb_used += resources.get("DISK_GB", 0)
         return {
             "vcpus_used": vcpus_used,
             "memory_mb_used": memory_mb_used,
@@ -8949,9 +9099,8 @@ class Database:
         treat that as "no schedulable host". Only the requested resource classes
         are checked, so a VCPU/MEMORY_MB-only request never fails on DISK_GB.
         """
-        # Providers carry no traits, so only positive required traits (not the
-        # forbidden `!`-prefixed ones) can exclude a provider.
-        has_required_trait = any(not trait.startswith("!") for trait in (required or []))
+        wanted_traits = {t for t in (required or []) if not t.startswith("!")}
+        forbidden_traits = {t[1:] for t in (required or []) if t.startswith("!")}
         allocation_requests: list[dict[str, Any]] = []
         provider_summaries: dict[str, Any] = {}
         with self._lock:
@@ -8976,8 +9125,8 @@ class Database:
                         * provider.allocation_ratio_disk
                     ),
                 }
-                # Emulator providers advertise no traits (see get_provider_traits).
-                if has_required_trait:
+                held = set(provider.traits)
+                if not wanted_traits <= held or forbidden_traits & held:
                     continue
                 fits = all(
                     rc in capacity and capacity[rc] - used_by_class.get(rc, 0) >= amount
@@ -8997,7 +9146,7 @@ class Database:
                         rc: {"capacity": cap, "used": used_by_class.get(rc, 0)}
                         for rc, cap in capacity.items()
                     },
-                    "traits": [],
+                    "traits": list(provider.traits),
                     "generation": provider.generation,
                     "parent_provider_uuid": provider.parent_provider_uuid,
                     "root_provider_uuid": provider.root_provider_uuid or provider.uuid,

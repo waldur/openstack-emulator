@@ -1,13 +1,14 @@
 """Placement API endpoints for OpenStack emulator.
 
-Implements a read-only subset of the OpenStack Placement API (microversion 1.0)
-covering the calls Waldur and other clients use for scheduling/quota inspection:
-list resource providers, fetch their inventories and current usages.
+Implements the subset of the OpenStack Placement API (microversion 1.0) that
+Waldur and other clients use for scheduling and quota inspection: resource
+providers, their inventories, usages, traits and allocations. Allocations are
+derived from the servers (their flavors), so they always match Nova.
 """
 
 from typing import Any
 
-from fastapi import APIRouter, Header, HTTPException, Query
+from fastapi import APIRouter, Body, Header, HTTPException, Query
 
 from emulator.core.database import db
 from emulator.core.simple_auth import validate_token_simple
@@ -154,15 +155,39 @@ async def get_provider_traits(
     provider_uuid: str,
     x_auth_token: str | None = Header(None, alias="X-Auth-Token"),
 ) -> dict[str, Any]:
-    """Get traits associated with a resource provider (always empty in emulator)."""
+    """Get the traits of a resource provider."""
     _require_token(x_auth_token)
     provider = db.get_resource_provider(provider_uuid)
     if provider is None:
         raise HTTPException(status_code=404, detail="No resource provider found")
     return {
-        "traits": [],
+        "traits": list(provider.traits),
         "resource_provider_generation": provider.generation,
     }
+
+
+@router.put("/resource_providers/{provider_uuid}/traits")
+async def set_provider_traits(
+    provider_uuid: str,
+    body: dict[str, Any] = Body(...),
+    x_auth_token: str | None = Header(None, alias="X-Auth-Token"),
+) -> dict[str, Any]:
+    """Replace a resource provider's traits; the generation must be current."""
+    _require_token(x_auth_token)
+    traits = body.get("traits")
+    generation = body.get("resource_provider_generation")
+    if not isinstance(traits, list) or not isinstance(generation, int):
+        raise HTTPException(
+            status_code=400,
+            detail="'traits' (a list) and 'resource_provider_generation' are required",
+        )
+    try:
+        provider = db.set_resource_provider_traits(provider_uuid, traits, generation)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if provider is None:
+        raise HTTPException(status_code=404, detail="No resource provider found")
+    return {"traits": list(provider.traits), "resource_provider_generation": provider.generation}
 
 
 @router.get("/resource_providers/{provider_uuid}/allocations")
@@ -170,12 +195,22 @@ async def get_provider_allocations(
     provider_uuid: str,
     x_auth_token: str | None = Header(None, alias="X-Auth-Token"),
 ) -> dict[str, Any]:
-    """Get current allocations against a resource provider (stubbed empty)."""
+    """Get the allocations against a resource provider, by consumer."""
     _require_token(x_auth_token)
-    provider = db.get_resource_provider(provider_uuid)
-    if provider is None:
+    allocations = db.get_provider_allocations(provider_uuid)
+    if allocations is None:
         raise HTTPException(status_code=404, detail="No resource provider found")
-    return {
-        "allocations": {},
-        "resource_provider_generation": provider.generation,
-    }
+    return allocations
+
+
+@router.get("/allocations/{consumer_uuid}")
+async def get_consumer_allocations(
+    consumer_uuid: str,
+    x_auth_token: str | None = Header(None, alias="X-Auth-Token"),
+) -> dict[str, Any]:
+    """Get a consumer's (a server's) allocations, by resource provider.
+
+    Placement answers 200 with empty allocations for a consumer it doesn't know.
+    """
+    _require_token(x_auth_token)
+    return db.get_consumer_allocations(consumer_uuid)

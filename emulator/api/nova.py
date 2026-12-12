@@ -2,10 +2,13 @@
 
 import logging
 from typing import Any, TypeGuard
+from uuid import uuid4
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
-from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
 
+from emulator.core import microversion
 from emulator.core.database import db
 from emulator.core.exceptions import (
     FixedIPAlreadyInUseError,
@@ -58,18 +61,27 @@ class ServerCreateRequest(BaseModel):
     config_drive: bool | None = None
     min_count: int = 1
     max_count: int = 1
+    description: str | None = None
 
 
 class ServerCreateBody(BaseModel):
     """Wrapper for server creation request."""
 
+    model_config = ConfigDict(populate_by_name=True)
+
     server: ServerCreateRequest
+    # Nova reads scheduler hints from beside "server"; "group" places the
+    # server in a server group.
+    scheduler_hints: dict[str, Any] | None = Field(None, alias="os:scheduler_hints")
 
 
 class ServerUpdateRequest(BaseModel):
     """Server update request body."""
 
+    model_config = ConfigDict(extra="allow")
+
     name: str | None = None
+    description: str | None = None
 
 
 class ServerUpdateBody(BaseModel):
@@ -289,7 +301,7 @@ async def list_servers_detail(
     )
 
     return {
-        "servers": [_server_view(s) for s in servers],
+        "servers": [_server_view(s, microversion.requested(request)) for s in servers],
         "servers_links": [],
     }
 
@@ -345,6 +357,13 @@ async def create_server(
 
     metadata = _validated_metadata(req.metadata or {})
     _enforce_metadata_quota(token.project_id, metadata)
+    _check_description(req.description, request)
+
+    group_id = (body.scheduler_hints or {}).get("group")
+    if group_id:
+        group = db.get_server_group(str(group_id))
+        if group is None or group.project_id != token.project_id:
+            raise HTTPException(status_code=400, detail=f"Server group {group_id} not found.")
 
     # Convert networks to dict format
     # Nova rejects a boot naming a group the project doesn't have. "default"
@@ -374,6 +393,7 @@ async def create_server(
             availability_zone=req.availability_zone or "nova",
             networks=networks,
             config_drive=req.config_drive,
+            description=req.description,
         )
     except PortNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -381,6 +401,8 @@ async def create_server(
         raise HTTPException(status_code=400, detail=f"Port {exc.port_id} is still in use.") from exc
 
     _attach_mapped_volumes(server.id, req.block_device_mapping_v2 or [])
+    if group_id:
+        db.add_server_to_group(str(group_id), server.id)
 
     # Return response with admin password
     response_data = server.to_dict(detailed=False)
@@ -394,6 +416,7 @@ async def create_server(
 @router.get("/v2.1/servers/{server_id}")
 async def get_server(
     server_id: str,
+    request: Request,
     x_auth_token: str | None = Header(None, alias="X-Auth-Token"),
 ) -> dict[str, Any]:
     """Get a server by ID."""
@@ -403,13 +426,14 @@ async def get_server(
     if not is_server_accessible(server, token):
         raise HTTPException(status_code=404, detail="Server not found")
 
-    return {"server": _server_view(server)}
+    return {"server": _server_view(server, microversion.requested(request))}
 
 
 @router.put("/v2.1/servers/{server_id}")
 async def update_server(
     server_id: str,
     body: ServerUpdateBody,
+    request: Request,
     x_auth_token: str | None = Header(None, alias="X-Auth-Token"),
 ) -> dict[str, Any]:
     """Update a server."""
@@ -419,11 +443,19 @@ async def update_server(
     if not is_server_accessible(server, token):
         raise HTTPException(status_code=404, detail="Server not found")
 
-    updated = db.update_server(server_id, name=body.server.name)
+    given = body.server.model_fields_set
+    if "description" in given:
+        _check_description(body.server.description, request)
+    updated = db.update_server(
+        server_id,
+        name=body.server.name,
+        description=body.server.description,
+        clear_description="description" in given and body.server.description is None,
+    )
     if not updated:
         raise HTTPException(status_code=404, detail="Server not found")
 
-    return {"server": _server_view(updated)}
+    return {"server": _server_view(updated, microversion.requested(request))}
 
 
 @router.delete("/v2.1/servers/{server_id}", status_code=204)
@@ -517,6 +549,21 @@ async def server_action(
         None,
     ):
         return run_server_action(server_id, action)
+
+    elif "rescue" in body:
+        rescue = body.get("rescue") or {}
+        image_ref = rescue.get("rescue_image_ref")
+        if image_ref and db.get_image(image_ref) is None:
+            raise HTTPException(status_code=400, detail=f"Image {image_ref} could not be found.")
+        run_server_action(server_id, "rescue")
+        # Nova answers 200 (not the action's usual 202) with the password of
+        # the rescue image's admin user.
+        return JSONResponse(
+            status_code=200, content={"adminPass": rescue.get("adminPass") or uuid4().hex[:12]}
+        )
+
+    elif "unrescue" in body:
+        return run_server_action(server_id, "unrescue")
 
     elif "os-getConsoleOutput" in body:
         # Return fake console output
@@ -676,13 +723,35 @@ def _server_security_groups(server: Server) -> list[SecurityGroup]:
     return sgs
 
 
-def _server_view(server: Server) -> dict[str, Any]:
+def _check_description(description: str | None, request: Request) -> None:
+    """Nova accepts a server description from 2.19, up to 255 characters."""
+    if description is None:
+        return
+    if microversion.requested(request) < (2, 19):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid input for field/attribute server. Additional properties are "
+            "not allowed ('description' was unexpected)",
+        )
+    if len(description) > 255:
+        raise HTTPException(
+            status_code=400, detail="Invalid input for field/attribute description."
+        )
+
+
+def _server_view(server: Server, version: microversion.Version = (2, 1)) -> dict[str, Any]:
     """A server's detailed representation, with groups taken from its ports.
 
     Nova lists a group by name, or by ID when it has none, and leaves the
     ``security_groups`` key out when the server's ports have no groups.
     """
     result = server.to_dict(detailed=True)
+    if version >= (2, 19):
+        result["description"] = server.description
+    if version >= (2, 47):
+        # Nova embeds the flavor the server was built or resized with, so its
+        # sizes survive the flavor's deletion.
+        result["flavor"] = dict(server.flavor_snapshot) or db._embedded_flavor(server.flavor_id)
     if db.list_ports(device_id=server.id):
         groups = [{"name": sg.name or sg.id} for sg in _server_security_groups(server)]
         if groups:
@@ -1077,12 +1146,19 @@ async def create_keypair(
     token = get_token_or_raise(x_auth_token)
 
     req = body.keypair
-    keypair = db.create_keypair(
-        name=req.name,
-        user_id=token.user_id,
-        public_key=req.public_key,
-        key_type=req.type,
-    )
+    if db.get_keypair(name=req.name, user_id=token.user_id) is not None:
+        # Nova: KeyPairExists -> 409
+        raise HTTPException(status_code=409, detail=f"Key pair '{req.name}' already exists.")
+    try:
+        keypair = db.create_keypair(
+            name=req.name,
+            user_id=token.user_id,
+            public_key=req.public_key,
+            key_type=req.type,
+        )
+    except ValueError as exc:
+        # Nova: InvalidKeypair -> 400
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     response = {"keypair": keypair.to_dict()}
     # If no public key was provided, we "generated" one

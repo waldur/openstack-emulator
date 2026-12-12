@@ -629,7 +629,7 @@ class TestKeypairEndpoints:
             json={
                 "keypair": {
                     "name": "imported-key",
-                    "public_key": "ssh-rsa AAAAB... user@example.com",
+                    "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f user@example.com",
                 }
             },
         )

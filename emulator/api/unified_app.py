@@ -93,6 +93,12 @@ def create_service_app(
     if include_scenarios and service_name != "scenarios":
         app.add_middleware(ScenarioMiddleware, service_name=service_name)
 
+    # Neutron ORs a list filter given more than once (?port_id=a&port_id=b)
+    if service_name == "neutron":
+        from emulator.core.repeated_filters import RepeatedFilterMiddleware
+
+        app.add_middleware(RepeatedFilterMiddleware)
+
     # Add OpenStack headers middleware
     add_openstack_headers_middleware(app, service_name, api_version)
 

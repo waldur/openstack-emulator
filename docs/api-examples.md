@@ -259,6 +259,31 @@ curl -s -X DELETE http://localhost:8774/v2.1/servers/{server_id} \
   -H "X-Auth-Token: $TOKEN"
 ```
 
+Server details follow the requested microversion (`OpenStack-API-Version:
+compute 2.87`, `compute latest`, or the older `X-OpenStack-Nova-API-Version`).
+Without one, a request gets 2.1. From 2.47 the flavor is embedded, as it was
+when the server got it, so its sizes survive the flavor's deletion; from 2.19
+servers carry a `description`.
+
+```bash
+curl -s http://localhost:8774/v2.1/servers/{server_id} \
+  -H "X-Auth-Token: $TOKEN" -H "OpenStack-API-Version: compute 2.87" | jq .server.flavor
+# {"original_name": "m1.small", "vcpus": 1, "ram": 2048, "disk": 20,
+#  "ephemeral": 0, "swap": 0, "extra_specs": {}}
+
+# Place a server in a server group (listed in the group's members until deleted)
+curl -s -X POST http://localhost:8774/v2.1/servers \
+  -H "X-Auth-Token: $TOKEN" -H "Content-Type: application/json" \
+  -d '{"server": {"name": "web-2", "imageRef": "...", "flavorRef": "1"},
+       "os:scheduler_hints": {"group": "<server group id>"}}'
+
+# Rescue (200, with the rescue admin password) and unrescue
+curl -s -X POST http://localhost:8774/v2.1/servers/{server_id}/action \
+  -H "X-Auth-Token: $TOKEN" -H "Content-Type: application/json" -d '{"rescue": null}'
+curl -s -X POST http://localhost:8774/v2.1/servers/{server_id}/action \
+  -H "X-Auth-Token: $TOKEN" -H "Content-Type: application/json" -d '{"unrescue": null}'
+```
+
 ### Server metadata
 
 Metadata can be handed to the server at boot through the `metadata` key of the
@@ -331,7 +356,10 @@ curl -s -X POST http://localhost:8774/v2.1/os-keypairs \
 curl -s -X POST http://localhost:8774/v2.1/os-keypairs \
   -H "X-Auth-Token: $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"keypair": {"name": "my-key", "public_key": "ssh-rsa AAAA..."}}' | jq
+  -d '{"keypair": {"name": "my-key", "public_key": "ssh-ed25519 AAAAC3Nza... me@host"}}' | jq
+# The fingerprint is Nova's: MD5 of the decoded key, as `ssh-keygen -l -E md5`
+# prints it. A malformed key is refused (400), and a name already taken by the
+# user is a conflict (409).
 
 # Delete keypair
 curl -s -X DELETE http://localhost:8774/v2.1/os-keypairs/my-key \
@@ -404,6 +432,12 @@ curl -s -X POST "http://localhost:8776/v3/$PROJECT_ID/types" \
   -H "X-Auth-Token: $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"volume_type": {"name": "ssd", "description": "SSD storage"}}' | jq
+
+# Change a volume's type (available or in-use volumes; 404 for an unknown type,
+# 400 for the type it already has). Per-type quota usage follows the volume.
+curl -s -X POST "http://localhost:8776/v3/$PROJECT_ID/volumes/{volume_id}/action" \
+  -H "X-Auth-Token: $TOKEN" -H "Content-Type: application/json" \
+  -d '{"os-retype": {"new_type": "ssd", "migration_policy": "never"}}'
 ```
 
 ## Glance (Image)
@@ -639,6 +673,10 @@ curl -s -X DELETE "http://localhost:9696/v2.0/routers/{router_id}" \
 
 ### Floating IPs
 
+A list filter given more than once matches any of its values, as in Neutron
+(this is how neutronclient sends a list): `?port_id=a&port_id=b` returns the
+floating IPs of both ports. This holds for every ID filter on every list.
+
 ```bash
 # List floating IPs
 curl -s "http://localhost:9696/v2.0/floatingips" \
@@ -773,9 +811,23 @@ RP_UUID=$(curl -s "http://localhost:8778/resource_providers" \
 curl -s "http://localhost:8778/resource_providers/$RP_UUID/inventories" \
   -H "X-Auth-Token: $TOKEN" | jq
 
-# Usages: live consumption, computed from running Nova servers
+# Usages: the sum of the allocations below
 curl -s "http://localhost:8778/resource_providers/$RP_UUID/usages" \
   -H "X-Auth-Token: $TOKEN" | jq
+
+# Allocations, by consumer (a Nova server) and by provider. They come from the
+# servers' flavors: a stopped server keeps its allocation, a shelved-offloaded
+# one has none, and one booted from a volume allocates no DISK_GB. An unknown
+# consumer gets empty allocations, as in Placement.
+curl -s "http://localhost:8778/allocations/{server_id}" -H "X-Auth-Token: $TOKEN" | jq
+curl -s "http://localhost:8778/resource_providers/$RP_UUID/allocations" \
+  -H "X-Auth-Token: $TOKEN" | jq
+
+# Traits: set them with the provider's current generation (409 when stale);
+# allocation_candidates honors required and forbidden (`!`) traits.
+curl -s -X PUT "http://localhost:8778/resource_providers/$RP_UUID/traits" \
+  -H "X-Auth-Token: $TOKEN" -H "Content-Type: application/json" \
+  -d '{"traits": ["CUSTOM_GPU"], "resource_provider_generation": 0}' | jq
 
 # Allocation candidates: pre-flight scheduler check. `resources` is comma-joined
 # CLASS:amount. `allocation_requests` is non-empty when a provider can place the

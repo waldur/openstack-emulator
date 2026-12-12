@@ -444,6 +444,12 @@ class Server:
     fault: dict[str, Any] | None = None
     # Resize tracking: stores original flavor_id during resize for revert
     original_flavor_id: str | None = None
+    # The flavor as it was when the server got it (create, resize, revert),
+    # which Nova embeds in server details from microversion 2.47. Kept on the
+    # server so it survives the flavor being deleted, as in Nova.
+    flavor_snapshot: dict[str, Any] = field(default_factory=dict)
+    # Free text, from microversion 2.19.
+    description: str | None = None
     # Stores the status before resize to restore on confirm/revert
     pre_resize_status: ServerStatus | None = None
     # A start, stop or reboot in progress: task_state steps through task_phases
@@ -3320,6 +3326,7 @@ class ResourceProvider:
     allocation_ratio_vcpu: float = 16.0
     allocation_ratio_memory: float = 1.5
     allocation_ratio_disk: float = 1.0
+    traits: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to Placement API response format."""

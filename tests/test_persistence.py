@@ -66,14 +66,21 @@ class TestPersistence(unittest.TestCase):
         self.assertEqual(loaded_image.min_disk, 10)
 
     def test_save_and_load_keypair(self):
-        self.db.create_keypair(name="test-key", user_id="test-user", public_key="ssh-rsa AAA...")
+        self.db.create_keypair(
+            name="test-key",
+            user_id="test-user",
+            public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f test",
+        )
 
         new_db = Database(persist_path=self.db_path)
         new_db.load()
 
         loaded_kp = new_db.get_keypair("test-key", "test-user")
         self.assertIsNotNone(loaded_kp)
-        self.assertEqual(loaded_kp.public_key, "ssh-rsa AAA...")
+        self.assertEqual(
+            loaded_kp.public_key,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f test",
+        )
 
     def test_auto_save_on_delete(self):
         server = self.db.create_server(
