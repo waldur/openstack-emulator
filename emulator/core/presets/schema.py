@@ -6,11 +6,17 @@ from pydantic import BaseModel, Field
 class SecurityGroupRuleConfig(BaseModel):
     """Configuration for a security group rule."""
 
+    #: Fixed ID; a random one when unset. A rule repeating one of the default
+    #: egress rules Neutron gives a new group takes that rule over.
+    id: str | None = None
+    description: str = ""
     direction: str = "ingress"
     protocol: str | None = None
     port_range_min: int | None = None
     port_range_max: int | None = None
     remote_ip_prefix: str | None = None
+    #: Group (name in the same project, or ID) the rule admits; may be one
+    #: declared later in the preset, or the rule's own group.
     remote_group: str | None = None
     ethertype: str = "IPv4"
 
@@ -19,6 +25,8 @@ class SecurityGroupConfig(BaseModel):
     """Configuration for a security group."""
 
     name: str
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
     description: str = ""
     project: str | None = None
     rules: list[SecurityGroupRuleConfig] = Field(default_factory=list)
@@ -28,39 +36,63 @@ class SubnetConfig(BaseModel):
     """Configuration for a subnet."""
 
     name: str
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
     cidr: str
     gateway: str | None = None
     enable_dhcp: bool = True
     dns_nameservers: list[str] = Field(default_factory=list)
     allocation_pools: list[dict[str, str]] = Field(default_factory=list)
     ip_version: int = 4
+    #: ``slaac``, ``dhcpv6-stateful`` or ``dhcpv6-stateless``. On ``slaac`` and
+    #: ``dhcpv6-stateless`` subnets a port's address comes from the prefix and
+    #: its MAC, so a preset port gives ``mac_address`` to reproduce one.
     ipv6_ra_mode: str | None = None
     ipv6_address_mode: str | None = None
+    description: str = ""
+    #: Static routes handed out by DHCP: ``[{destination, nexthop}]``.
+    host_routes: list[dict[str, str]] = Field(default_factory=list)
 
 
 class NetworkConfig(BaseModel):
     """Configuration for a network."""
 
     name: str
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
     project: str | None = None
     external: bool = False
     shared: bool = False
     subnets: list[SubnetConfig] = Field(default_factory=list)
+    description: str = ""
+    mtu: int = 1500
+    port_security_enabled: bool = True
+    #: Provider attributes: ``vxlan``, ``vlan``, ``flat``, ``geneve``...
+    provider_network_type: str | None = None
+    provider_physical_network: str | None = None
+    provider_segmentation_id: int | None = None
 
 
 class RouterInterfaceConfig(BaseModel):
-    """Configuration for a router interface."""
+    """A router interface: on a subnet (taking its gateway address), or on a port."""
 
-    subnet: str
+    subnet: str | None = None
+    port: str | None = None
 
 
 class RouterConfig(BaseModel):
     """Configuration for a router."""
 
     name: str
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
     project: str | None = None
     external_network: str | None = None
     interfaces: list[RouterInterfaceConfig] = Field(default_factory=list)
+    description: str = ""
+    #: Static routes: ``[{destination, nexthop}]``; the next hop must be on a
+    #: subnet the router has an interface on.
+    routes: list[dict[str, str]] = Field(default_factory=list)
 
 
 class FloatingIPConfig(BaseModel):
@@ -70,6 +102,77 @@ class FloatingIPConfig(BaseModel):
     floating_network: str
     server: str | None = None
     fixed_ip: str | None = None
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
+    #: Floating address to take; allocated from the network's pool when unset.
+    address: str | None = None
+    #: Port (name or ID) to associate the floating IP with.
+    port: str | None = None
+
+
+class FixedIPConfig(BaseModel):
+    """A fixed IP of a port."""
+
+    #: Subnet (name or ID) the address belongs to.
+    subnet: str
+    #: Address to take; allocated from the subnet when unset.
+    ip_address: str | None = None
+
+
+class PortConfig(BaseModel):
+    """Configuration for a Neutron port, created unbound."""
+
+    name: str
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
+    network: str
+    project: str | None = None
+    description: str = ""
+    mac_address: str | None = None
+    fixed_ips: list[FixedIPConfig] = Field(default_factory=list)
+    #: Security groups (names in the port's project, or IDs).
+    security_groups: list[str] = Field(default_factory=list)
+    port_security_enabled: bool = True
+    #: ``[{ip_address, mac_address?}]``, e.g. a VIP shared by two servers.
+    allowed_address_pairs: list[dict[str, str]] = Field(default_factory=list)
+
+
+class RbacPolicyConfig(BaseModel):
+    """A Neutron RBAC policy sharing a network or security group with projects."""
+
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
+    #: ``network`` or ``security_group``.
+    object_type: str = "network"
+    #: The shared object: a name (in the owner's project for a security group) or an ID.
+    object: str
+    #: ``access_as_shared``, or ``access_as_external`` for a network that
+    #: projects may use for router gateways and floating IPs.
+    action: str = "access_as_shared"
+    #: Project (name or ID) the object is shared with, or ``*`` for all.
+    target_project: str = "*"
+    #: Owner; defaults to the object's project.
+    project: str | None = None
+
+
+class FlavorConfig(BaseModel):
+    """Configuration for a Nova flavor.
+
+    A flavor named like an existing one that no server uses replaces it, so a
+    preset can give the standard flavor names its own IDs and sizes.
+    """
+
+    name: str
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
+    vcpus: int
+    #: RAM in MiB.
+    ram: int
+    #: Root disk in GiB.
+    disk: int = 0
+    ephemeral: int = 0
+    swap: int = 0
+    is_public: bool = True
 
 
 class ServerConfig(BaseModel):
@@ -78,7 +181,8 @@ class ServerConfig(BaseModel):
     name: str
     project: str | None = None
     flavor: str = "m1.small"
-    image: str
+    #: Image to boot from. Leave unset for a server that boots from a volume.
+    image: str | None = None
     network: str | None = None
     networks: list[str] = Field(default_factory=list)
     security_groups: list[str] = Field(default_factory=list)
@@ -86,6 +190,12 @@ class ServerConfig(BaseModel):
     availability_zone: str | None = None
     metadata: dict[str, str] = Field(default_factory=dict)
     user_data: str | None = None
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
+    #: Existing ports (name or ID) to bind, as ``--nic port-id=...`` does.
+    ports: list[str] = Field(default_factory=list)
+    #: Volume (name or ID) the server boots from; attached as ``/dev/vda``.
+    boot_volume: str | None = None
 
 
 class VolumeAttachmentConfig(BaseModel):
@@ -106,6 +216,10 @@ class VolumeConfig(BaseModel):
     bootable: bool = False
     attach_to: str | None = None
     device: str | None = None
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
+    #: Image (name or ID) the volume was created from; makes it bootable.
+    image: str | None = None
 
 
 class SnapshotConfig(BaseModel):
@@ -166,6 +280,8 @@ class ImageConfig(BaseModel):
     """Configuration for a Glance image."""
 
     name: str
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
     visibility: str = "public"
     container_format: str = "bare"
     disk_format: str = "qcow2"
@@ -181,6 +297,8 @@ class UserConfig(BaseModel):
     """Configuration for a user."""
 
     name: str
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
     password: str = "password"
     email: str | None = None
     roles: list[str] = Field(default_factory=list)
@@ -190,10 +308,17 @@ class ProjectConfig(BaseModel):
     """Configuration for a project/tenant."""
 
     name: str
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
     description: str = ""
     domain: str = "default"
     tags: list[str] = Field(default_factory=list)
     users: list[UserConfig] = Field(default_factory=list)
+    #: Quota limits by their OpenStack names, across Nova (``instances``,
+    #: ``cores``, ``ram``), Cinder (``volumes``, ``gigabytes``, ``snapshots``)
+    #: and Neutron (``network``, ``subnet``, ``port``, ``router``,
+    #: ``floatingip``, ``security_group``, ``security_group_rule``).
+    quotas: dict[str, int] = Field(default_factory=dict)
 
 
 class GroupConfig(BaseModel):
@@ -263,6 +388,8 @@ class VolumeTypeConfig(BaseModel):
     """Configuration for a Cinder volume type."""
 
     name: str
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
     description: str = ""
     is_public: bool = True
     extra_specs: dict[str, str] = Field(default_factory=dict)
@@ -360,12 +487,15 @@ class NeutronConfig(BaseModel):
     routers: list[RouterConfig] = Field(default_factory=list)
     security_groups: list[SecurityGroupConfig] = Field(default_factory=list)
     floating_ips: list[FloatingIPConfig] = Field(default_factory=list)
+    ports: list[PortConfig] = Field(default_factory=list)
+    rbac_policies: list[RbacPolicyConfig] = Field(default_factory=list)
 
 
 class NovaConfig(BaseModel):
     """Configuration for Nova resources."""
 
     keypairs: list[KeypairConfig] = Field(default_factory=list)
+    flavors: list[FlavorConfig] = Field(default_factory=list)
     servers: list[ServerConfig] = Field(default_factory=list)
 
 

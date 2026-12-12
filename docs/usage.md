@@ -297,7 +297,7 @@ The emulator initializes with default resources:
 
 ## Seeding sample resources with presets
 
-The emulator ships eight built-in presets that add projects, networks, servers, volumes, and so on at startup. Bundled with the installed package at `emulator/presets/*.yaml`:
+The emulator ships nine built-in presets that add projects, networks, servers, volumes, and so on at startup. Bundled with the installed package at `emulator/presets/*.yaml`:
 
 | Preset | Use case |
 |---|---|
@@ -309,6 +309,7 @@ The emulator ships eight built-in presets that add projects, networks, servers, 
 | `multi-tier` | Strict network segmentation across availability zones |
 | `stress-test` | 100+ servers / 50+ volumes for scale tests |
 | `waldur-site-agent` | Waldur-shaped tenant plus federated identity — see [federation.md](./federation.md) |
+| `advanced-networking` | RBAC-shared networks and groups, a provider VLAN, IPv6-only and dual-stack networks, a router on a port with static routes — see [below](#networking) |
 
 Load one on startup:
 
@@ -354,6 +355,195 @@ keystone:
 Standalone users are how a preset stands in for a domain-specific identity
 backend with fixed user IDs, or for users pre-provisioned for federated login;
 see [federation.md](./federation.md#federated-users).
+
+### Reproducing a cloud with fixed IDs
+
+A client that stores backend IDs, such as a Waldur demo preset, can only run
+against the emulator if every object is served under the ID it holds: a client
+that cannot find an object by its ID treats it as gone. Every object a preset
+creates takes an optional `id` (any string, not only a UUID): projects, users,
+images, networks, subnets, security groups, routers, ports, floating IPs,
+flavors, servers, volumes and volume types. References accept a name or an ID.
+
+```yaml
+keystone:
+  projects:
+    - name: web-production
+      id: tenant-web-001
+      users: [{name: web-user, id: user-web-001, password: demo, roles: [member]}]
+      quotas: {instances: 10, cores: 8, ram: 16384, gigabytes: 100, floatingip: 5}
+glance:
+  images: [{name: Ubuntu 22.04, id: image-ubuntu-2204}]
+neutron:
+  networks:
+    - {name: public, id: net-external-001, external: true, shared: true,
+       subnets: [{name: public-subnet, cidr: 198.51.100.0/24, enable_dhcp: false}]}
+    - {name: web-net, id: net-web-001, project: web-production,
+       subnets: [{name: web-subnet, id: subnet-web-001, cidr: 192.168.10.0/24}]}
+  security_groups:
+    - {name: default, id: sg-web-default, project: web-production}
+  ports:                                  # created unbound; servers bind them
+    - name: web-01-port
+      id: port-web-001
+      network: web-net
+      project: web-production
+      fixed_ips: [{subnet: web-subnet, ip_address: 192.168.10.11}]
+      security_groups: [default]
+  floating_ips:
+    - {id: fip-001, project: web-production, floating_network: public,
+       address: 198.51.100.21, port: web-01-port}
+nova:
+  flavors:
+    - {name: m1.small, id: flavor-small-001, vcpus: 1, ram: 2048, disk: 20}
+  servers:
+    - name: web-01
+      id: instance-web-001
+      project: web-production
+      flavor: m1.small
+      ports: [web-01-port]
+      boot_volume: web-01-system          # no image: boots from this volume
+cinder:
+  volume_types: [{name: ssd, id: volume-type-ssd}]
+  volumes:
+    - {name: web-01-system, id: vol-web-sys-001, project: web-production,
+       size: 20, volume_type: ssd, image: Ubuntu 22.04}
+    - {name: web-01-data, id: vol-web-data-001, project: web-production,
+       size: 50, attach_to: web-01, device: /dev/vdb}
+```
+
+What the fields do:
+
+- **`quotas`** on a project sets its limits by their OpenStack names, across
+  Nova (`instances`, `cores`, `ram`, `key_pairs`, `server_groups`, …), Cinder
+  (`volumes`, `gigabytes`, `snapshots`, `per_volume_gigabytes`, `backups`, …,
+  and per volume type: `gigabytes_ssd`, `volumes_ssd`, `snapshots_ssd`) and
+  Neutron (`network`, `subnet`, `port`, `router`, `floatingip`,
+  `security_group`, `security_group_rule`, …). An unknown key fails the row.
+  Quotas are set after the volume types exist, and again on every reload.
+- **`ports`** are created before servers with the fixed IPs and security
+  groups given. A server lists them under `ports` and binds them, as
+  `--nic port-id=` does. When the server names no security groups of its own,
+  it reports its ports' groups.
+- **`boot_volume`** attaches a volume to the server as `/dev/vda` and marks it
+  bootable; such a server needs no `image`, and Nova reports its image as `""`.
+  `image` on a volume records the image it was made from and also makes it
+  bootable.
+- **`floating_ips`** take a fixed `address` and a `port` to associate with.
+  They are created after the servers, so `server:` (the server's first port)
+  works as well.
+- **`flavors`** and **`volume_types`** replace an emulator default of the same
+  name when no server or volume uses it yet. The emulator starts with `m1.tiny`
+  to `m1.xlarge` under IDs `1` to `5`, and with an `ssd` volume type; a preset
+  can give those names its own IDs and sizes without two objects sharing a
+  name.
+- **Security group names** are looked up within the project, so every project
+  can have its own `default`.
+
+### Networking
+
+The Neutron sections cover what a cloud with tenants' own networking has. The
+built-in `advanced-networking` preset uses all of it.
+
+```yaml
+neutron:
+  networks:
+    - name: shared-services
+      project: net-team
+      mtu: 9000
+      provider_network_type: vlan        # also provider_physical_network,
+      provider_segmentation_id: 120      # port_security_enabled, description
+      subnets:
+        - {name: shared-v4, cidr: 10.50.0.0/24,
+           host_routes: [{destination: 10.99.0.0/16, nexthop: 10.50.0.254}]}
+    - name: v6-only                      # an IPv6-only network
+      project: app-a
+      subnets:
+        - {name: v6-slaac, cidr: "2001:db8:10::/64", ip_version: 6,
+           ipv6_ra_mode: slaac, ipv6_address_mode: slaac}
+  security_groups:
+    - name: web
+      project: app-a
+      rules:
+        - {id: rule-web-from-lb, protocol: tcp, port_range_min: 8080,
+           port_range_max: 8080, remote_group: lb}     # declared below
+        - {ethertype: IPv6, protocol: tcp, port_range_min: 443,
+           port_range_max: 443, remote_ip_prefix: "::/0"}
+    - name: lb
+      project: app-a
+      rules: [{remote_group: lb}]                     # its own members
+  ports:
+    - name: web-v6
+      network: v6-only
+      project: app-a
+      mac_address: "fa:16:3e:00:60:01"
+      fixed_ips: [{subnet: v6-slaac, ip_address: "2001:db8:10:0:f816:3eff:fe00:6001"}]
+    - name: lb-1
+      network: app-a-net
+      project: app-a
+      allowed_address_pairs: [{ip_address: 192.168.50.100}]
+  rbac_policies:
+    - {object: shared-services, target_project: app-a}          # access_as_shared
+    - {object: public, action: access_as_external, target_project: app-a}
+    - {object_type: security_group, object: monitoring, project: net-team,
+       target_project: "*"}
+  routers:
+    - name: router-a
+      project: app-a
+      external_network: public
+      interfaces: [{subnet: v6-slaac}, {port: router-a-net}]
+      routes: [{destination: 10.99.0.0/16, nexthop: 192.168.50.254}]
+```
+
+- **RBAC policies** share a network (`access_as_shared`, or
+  `access_as_external` for router gateways and floating IPs) or a security
+  group with one project, or with every project (`target_project: "*"`). They
+  are created after networks and groups and before routers, so a router's
+  gateway may be a network external to its project through RBAC alone. A
+  network declared `external: true` is external to every project, as
+  `router:external` is in Neutron.
+- **Security group rules** may name a remote group declared later in the
+  preset, or their own group. A rule that repeats one of the default egress
+  rules Neutron gives a new group is not added twice; with an `id` it takes that
+  rule over, so a mirrored group keeps all its rule IDs.
+- **IPv6.** On `slaac` and `dhcpv6-stateless` subnets an address is the
+  prefix plus the port's MAC, and Neutron refuses a chosen one. To reproduce a
+  port, give its `mac_address`; an `ip_address` it lists must be the one that
+  MAC yields, or the row fails. `dhcpv6-stateful` subnets take addresses as
+  given. An IPv6-only external network is refused, as in Neutron.
+- **Router interfaces** sit on a subnet (taking its gateway address) or on a
+  declared port. `routes` are static routes whose next hop is on one of them.
+
+### Loading a preset into a running emulator
+
+The status UI service (port 10000) loads a preset sent in the request, so a
+client can seed an emulator that is already running with a cloud it describes
+itself:
+
+```bash
+TOKEN=$(openstack token issue -f value -c id)   # an admin token
+curl -X POST http://localhost:10000/api/resource-presets/load/inline \
+  -H "X-Auth-Token: $TOKEN" -H "Content-Type: application/json" \
+  -d '{"reset": true, "config": {"name": "mirror", "nova": {"servers": []}}}'
+```
+
+- `config` is the preset, in the same shape as a preset file, as JSON.
+- `reset: true` first returns the emulator to a fresh start: every object is
+  removed, and the defaults (admin project and user, standard flavors, volume
+  types, external network) come back. Deployment settings such as
+  `--port-offset` stay. Every token is revoked, the caller's included, so
+  clients authenticate again. With `--persist-db`, the empty state is saved.
+- It needs an admin token: a Keystone token in `X-Auth-Token`, or the status
+  UI's session cookie.
+- A row that fails makes the response a 400 that lists the errors and what was
+  created, since the cloud then does not match the preset.
+
+`GET /api/resource-presets` and `POST /api/resource-presets/{name}` list and
+load the built-in presets the same way.
+
+A load fails a row, naming it, when its ID is taken by another object, when
+an object of the same name already exists under another ID, or when a
+reference does not resolve. Reloading a preset over its own objects changes
+nothing. Persisted state (`--persist-db`) keeps the IDs.
 
 In Kubernetes the same flags are surfaced as the `preset.name` and `customPreset.{enabled,yaml}` chart values — see [Kubernetes Deployment](./kubernetes.md).
 

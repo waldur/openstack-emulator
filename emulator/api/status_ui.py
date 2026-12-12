@@ -6010,6 +6010,55 @@ async def api_list_resource_presets() -> dict:
     }
 
 
+class InlinePresetRequest(BaseModel):
+    """A preset given in full, as a built-in preset file would hold it."""
+
+    config: dict
+    #: Wipe the cloud back to a fresh start before loading.
+    reset: bool = False
+
+
+@router.post("/api/resource-presets/load/inline")
+async def api_load_inline_preset(
+    body: InlinePresetRequest,
+    request: Request,
+    auth_token: str | None = Cookie(default=None),
+) -> dict:
+    """Load a preset sent in the request, optionally into a freshly reset cloud.
+
+    This is how a client seeds a running emulator with a cloud it describes
+    itself, for instance one mirroring the backend IDs it already stores. As it
+    can wipe everything, it takes an admin token: the status UI's session
+    cookie, or a Keystone token in ``X-Auth-Token``. A reset revokes every
+    token, that one included, so clients authenticate again afterwards.
+    """
+    token = validate_token_simple(
+        request.headers.get("X-Auth-Token") or auth_token, "Status UI presets"
+    )
+    if not token.is_admin:
+        raise HTTPException(status_code=403, detail="Loading a preset needs an admin token")
+
+    if body.reset:
+        db.reset()
+    result = PresetLoader(db).load_preset_from_dict(body.config)
+    if not result.success or result.errors:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": f"Failed to load preset '{result.preset_name}'",
+                "errors": result.errors,
+                "resources_created": result.resources_created,
+            },
+        )
+    return {
+        "message": f"Preset '{result.preset_name}' loaded successfully",
+        "preset_name": result.preset_name,
+        "reset": body.reset,
+        "resources_created": result.resources_created,
+        "total_resources": result.resource_count,
+    }
+
+
 @router.post("/api/resource-presets/{preset_name}")
 async def api_load_resource_preset(preset_name: str) -> dict:
     """Load a resource preset by name."""
