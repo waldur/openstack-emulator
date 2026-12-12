@@ -683,6 +683,12 @@ def _server_view(server: Server) -> dict[str, Any]:
     ``security_groups`` key out when the server's ports have no groups.
     """
     result = server.to_dict(detailed=True)
+    # Nova always reports the attached volumes; clients read a server's disks
+    # from here rather than asking Cinder.
+    result["os-extended-volumes:volumes_attached"] = [
+        {"id": attachment.volume_id, "delete_on_termination": False}
+        for attachment in db.list_server_volume_attachments(server.id)
+    ]
     if db.list_ports(device_id=server.id):
         groups = [{"name": sg.name or sg.id} for sg in _server_security_groups(server)]
         if groups:

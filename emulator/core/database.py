@@ -1196,10 +1196,11 @@ class Database:
         availability_zone: str = "nova",
         networks: list[dict[str, Any]] | None = None,
         config_drive: bool | None = None,
+        server_id: str | None = None,
     ) -> Server:
         """Create a new server."""
         with self._lock:
-            server_id = str(uuid4())
+            server_id = self._claim_id(self._servers, server_id, "server")
             server = Server(
                 id=server_id,
                 name=name,
@@ -1398,6 +1399,20 @@ class Database:
                 }
             ]
         return addresses
+
+    @staticmethod
+    def _claim_id(collection: dict[str, Any], requested: str | None, kind: str) -> str:
+        """Return the ID a new object gets: the requested one, or a fresh UUID.
+
+        A requested ID lets a preset reproduce a cloud whose object IDs a client
+        already holds. It must not already be taken in its collection, or the
+        new object would silently replace the old one.
+        """
+        if requested is None:
+            return str(uuid4())
+        if requested in collection:
+            raise ValueError(f"A {kind} with ID {requested} already exists")
+        return requested
 
     def _generate_mac(self) -> str:
         """Generate a random MAC address."""
@@ -3905,6 +3920,7 @@ class Database:
         snapshot_id: str | None = None,
         image_id: str | None = None,
         multiattach: bool = False,
+        volume_id: str | None = None,
     ) -> Volume:
         """Create a new volume."""
         with self._lock:
@@ -3919,7 +3935,7 @@ class Database:
                     volume_type = "lvmdriver-1"
 
             volume = Volume(
-                id=str(uuid4()),
+                id=self._claim_id(self._volumes, volume_id, "volume"),
                 name=name,
                 description=description,
                 status=VolumeStatus.CREATING,
@@ -4384,11 +4400,12 @@ class Database:
         description: str = "",
         is_public: bool = True,
         extra_specs: dict[str, str] | None = None,
+        volume_type_id: str | None = None,
     ) -> VolumeType:
         """Create a new volume type."""
         with self._lock:
             vtype = VolumeType(
-                id=str(uuid4()),
+                id=self._claim_id(self._volume_types, volume_type_id, "volume type"),
                 name=name,
                 description=description,
                 is_public=is_public,
@@ -4582,11 +4599,12 @@ class Database:
         architecture: str | None = None,
         os_distro: str | None = None,
         os_version: str | None = None,
+        image_id: str | None = None,
     ) -> GlanceImage:
         """Create a new Glance image."""
         with self._lock:
             image = GlanceImage(
-                id=str(uuid4()),
+                id=self._claim_id(self._glance_images, image_id, "image"),
                 name=name,
                 status=ImageStatus.QUEUED,
                 visibility=visibility,
@@ -5094,11 +5112,12 @@ class Database:
         provider_network_type: str | None = None,
         provider_physical_network: str | None = None,
         provider_segmentation_id: int | None = None,
+        network_id: str | None = None,
     ) -> Network:
         """Create a new network."""
         with self._lock:
             network = Network(
-                id=str(uuid4()),
+                id=self._claim_id(self._networks, network_id, "network"),
                 name=name,
                 description=description,
                 project_id=project_id,
@@ -5325,6 +5344,7 @@ class Database:
         enable_dhcp: bool = True,
         ipv6_ra_mode: str | None = None,
         ipv6_address_mode: str | None = None,
+        subnet_id: str | None = None,
     ) -> Subnet | None:
         """Create a new subnet.
 
@@ -5358,7 +5378,7 @@ class Database:
                 pools = self._default_allocation_pools(cidr, ip_version, gateway_ip)
 
             subnet = Subnet(
-                id=str(uuid4()),
+                id=self._claim_id(self._subnets, subnet_id, "subnet"),
                 name=name,
                 description=description,
                 network_id=network_id,
@@ -5727,6 +5747,7 @@ class Database:
         port_security_enabled: bool = True,
         validate_fixed_ips: bool = False,
         allowed_address_pairs: list[dict[str, str]] | None = None,
+        port_id: str | None = None,
     ) -> Port | None:
         """Create a new port.
 
@@ -5764,7 +5785,7 @@ class Database:
                 port_fixed_ips = self._auto_allocate_fixed_ips(network, mac_address)
 
             port = Port(
-                id=str(uuid4()),
+                id=self._claim_id(self._ports, port_id, "port"),
                 name=name,
                 description=description,
                 network_id=network_id,
@@ -6135,10 +6156,11 @@ class Database:
         description: str = "",
         admin_state_up: bool = True,
         external_gateway_info: dict[str, Any] | None = None,
+        router_id: str | None = None,
     ) -> Router:
         """Create a new router."""
         with self._lock:
-            router_id = str(uuid4())
+            router_id = self._claim_id(self._routers, router_id, "router")
             ext_gateway = self._build_external_gateway_info(external_gateway_info, router_id)
 
             router = Router(
@@ -6390,6 +6412,7 @@ class Database:
         port_id: str | None = None,
         fixed_ip_address: str | None = None,
         floating_ip_address: str | None = None,
+        floatingip_id: str | None = None,
     ) -> FloatingIP | None:
         """Create a new floating IP.
 
@@ -6431,7 +6454,7 @@ class Database:
                     raise IpAddressGenerationFailureError(floating_network_id)
 
             # Create floating IP ID first (needed for port device_id)
-            fip_id = str(uuid4())
+            fip_id = self._claim_id(self._floating_ips, floatingip_id, "floating IP")
 
             # Pair the address with the subnet that actually contains it. Taking
             # the network's first subnet mislabels the port on a multi-subnet
@@ -6609,11 +6632,12 @@ class Database:
         name: str,
         project_id: str,
         description: str = "",
+        security_group_id: str | None = None,
     ) -> SecurityGroup:
         """Create a new security group."""
         with self._lock:
             sg = SecurityGroup(
-                id=str(uuid4()),
+                id=self._claim_id(self._security_groups, security_group_id, "security group"),
                 name=name,
                 description=description,
                 project_id=project_id,

@@ -19,6 +19,8 @@ class SecurityGroupConfig(BaseModel):
     """Configuration for a security group."""
 
     name: str
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
     description: str = ""
     project: str | None = None
     rules: list[SecurityGroupRuleConfig] = Field(default_factory=list)
@@ -28,6 +30,8 @@ class SubnetConfig(BaseModel):
     """Configuration for a subnet."""
 
     name: str
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
     cidr: str
     gateway: str | None = None
     enable_dhcp: bool = True
@@ -42,6 +46,8 @@ class NetworkConfig(BaseModel):
     """Configuration for a network."""
 
     name: str
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
     project: str | None = None
     external: bool = False
     shared: bool = False
@@ -58,6 +64,8 @@ class RouterConfig(BaseModel):
     """Configuration for a router."""
 
     name: str
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
     project: str | None = None
     external_network: str | None = None
     interfaces: list[RouterInterfaceConfig] = Field(default_factory=list)
@@ -70,6 +78,56 @@ class FloatingIPConfig(BaseModel):
     floating_network: str
     server: str | None = None
     fixed_ip: str | None = None
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
+    #: Floating address to take; allocated from the network's pool when unset.
+    address: str | None = None
+    #: Port (name or ID) to associate the floating IP with.
+    port: str | None = None
+
+
+class FixedIPConfig(BaseModel):
+    """A fixed IP of a port."""
+
+    #: Subnet (name or ID) the address belongs to.
+    subnet: str
+    #: Address to take; allocated from the subnet when unset.
+    ip_address: str | None = None
+
+
+class PortConfig(BaseModel):
+    """Configuration for a Neutron port, created unbound."""
+
+    name: str
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
+    network: str
+    project: str | None = None
+    description: str = ""
+    mac_address: str | None = None
+    fixed_ips: list[FixedIPConfig] = Field(default_factory=list)
+    #: Security groups (names in the port's project, or IDs).
+    security_groups: list[str] = Field(default_factory=list)
+
+
+class FlavorConfig(BaseModel):
+    """Configuration for a Nova flavor.
+
+    A flavor named like an existing one that no server uses replaces it, so a
+    preset can give the standard flavor names its own IDs and sizes.
+    """
+
+    name: str
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
+    vcpus: int
+    #: RAM in MiB.
+    ram: int
+    #: Root disk in GiB.
+    disk: int = 0
+    ephemeral: int = 0
+    swap: int = 0
+    is_public: bool = True
 
 
 class ServerConfig(BaseModel):
@@ -78,7 +136,8 @@ class ServerConfig(BaseModel):
     name: str
     project: str | None = None
     flavor: str = "m1.small"
-    image: str
+    #: Image to boot from. Leave unset for a server that boots from a volume.
+    image: str | None = None
     network: str | None = None
     networks: list[str] = Field(default_factory=list)
     security_groups: list[str] = Field(default_factory=list)
@@ -86,6 +145,12 @@ class ServerConfig(BaseModel):
     availability_zone: str | None = None
     metadata: dict[str, str] = Field(default_factory=dict)
     user_data: str | None = None
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
+    #: Existing ports (name or ID) to bind, as ``--nic port-id=...`` does.
+    ports: list[str] = Field(default_factory=list)
+    #: Volume (name or ID) the server boots from; attached as ``/dev/vda``.
+    boot_volume: str | None = None
 
 
 class VolumeAttachmentConfig(BaseModel):
@@ -106,6 +171,10 @@ class VolumeConfig(BaseModel):
     bootable: bool = False
     attach_to: str | None = None
     device: str | None = None
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
+    #: Image (name or ID) the volume was created from; makes it bootable.
+    image: str | None = None
 
 
 class SnapshotConfig(BaseModel):
@@ -166,6 +235,8 @@ class ImageConfig(BaseModel):
     """Configuration for a Glance image."""
 
     name: str
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
     visibility: str = "public"
     container_format: str = "bare"
     disk_format: str = "qcow2"
@@ -181,6 +252,8 @@ class UserConfig(BaseModel):
     """Configuration for a user."""
 
     name: str
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
     password: str = "password"
     email: str | None = None
     roles: list[str] = Field(default_factory=list)
@@ -190,10 +263,17 @@ class ProjectConfig(BaseModel):
     """Configuration for a project/tenant."""
 
     name: str
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
     description: str = ""
     domain: str = "default"
     tags: list[str] = Field(default_factory=list)
     users: list[UserConfig] = Field(default_factory=list)
+    #: Quota limits by their OpenStack names, across Nova (``instances``,
+    #: ``cores``, ``ram``), Cinder (``volumes``, ``gigabytes``, ``snapshots``)
+    #: and Neutron (``network``, ``subnet``, ``port``, ``router``,
+    #: ``floatingip``, ``security_group``, ``security_group_rule``).
+    quotas: dict[str, int] = Field(default_factory=dict)
 
 
 class GroupConfig(BaseModel):
@@ -263,6 +343,8 @@ class VolumeTypeConfig(BaseModel):
     """Configuration for a Cinder volume type."""
 
     name: str
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
     description: str = ""
     is_public: bool = True
     extra_specs: dict[str, str] = Field(default_factory=dict)
@@ -360,12 +442,14 @@ class NeutronConfig(BaseModel):
     routers: list[RouterConfig] = Field(default_factory=list)
     security_groups: list[SecurityGroupConfig] = Field(default_factory=list)
     floating_ips: list[FloatingIPConfig] = Field(default_factory=list)
+    ports: list[PortConfig] = Field(default_factory=list)
 
 
 class NovaConfig(BaseModel):
     """Configuration for Nova resources."""
 
     keypairs: list[KeypairConfig] = Field(default_factory=list)
+    flavors: list[FlavorConfig] = Field(default_factory=list)
     servers: list[ServerConfig] = Field(default_factory=list)
 
 

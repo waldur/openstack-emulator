@@ -355,6 +355,92 @@ Standalone users are how a preset stands in for a domain-specific identity
 backend with fixed user IDs, or for users pre-provisioned for federated login;
 see [federation.md](./federation.md#federated-users).
 
+### Reproducing a cloud with fixed IDs
+
+A client that stores backend IDs, such as a Waldur demo preset, can only run
+against the emulator if every object is served under the ID it holds: a client
+that cannot find an object by its ID treats it as gone. Every object a preset
+creates takes an optional `id` (any string, not only a UUID): projects, users,
+images, networks, subnets, security groups, routers, ports, floating IPs,
+flavors, servers, volumes and volume types. References accept a name or an ID.
+
+```yaml
+keystone:
+  projects:
+    - name: web-production
+      id: tenant-web-001
+      users: [{name: web-user, id: user-web-001, password: demo, roles: [member]}]
+      quotas: {instances: 10, cores: 8, ram: 16384, gigabytes: 100, floatingip: 5}
+glance:
+  images: [{name: Ubuntu 22.04, id: image-ubuntu-2204}]
+neutron:
+  networks:
+    - {name: public, id: net-external-001, external: true, shared: true,
+       subnets: [{name: public-subnet, cidr: 198.51.100.0/24, enable_dhcp: false}]}
+    - {name: web-net, id: net-web-001, project: web-production,
+       subnets: [{name: web-subnet, id: subnet-web-001, cidr: 192.168.10.0/24}]}
+  security_groups:
+    - {name: default, id: sg-web-default, project: web-production}
+  ports:                                  # created unbound; servers bind them
+    - name: web-01-port
+      id: port-web-001
+      network: web-net
+      project: web-production
+      fixed_ips: [{subnet: web-subnet, ip_address: 192.168.10.11}]
+      security_groups: [default]
+  floating_ips:
+    - {id: fip-001, project: web-production, floating_network: public,
+       address: 198.51.100.21, port: web-01-port}
+nova:
+  flavors:
+    - {name: m1.small, id: flavor-small-001, vcpus: 1, ram: 2048, disk: 20}
+  servers:
+    - name: web-01
+      id: instance-web-001
+      project: web-production
+      flavor: m1.small
+      ports: [web-01-port]
+      boot_volume: web-01-system          # no image: boots from this volume
+cinder:
+  volume_types: [{name: ssd, id: volume-type-ssd}]
+  volumes:
+    - {name: web-01-system, id: vol-web-sys-001, project: web-production,
+       size: 20, volume_type: ssd, image: Ubuntu 22.04}
+    - {name: web-01-data, id: vol-web-data-001, project: web-production,
+       size: 50, attach_to: web-01, device: /dev/vdb}
+```
+
+What the fields do:
+
+- **`quotas`** on a project sets its limits by their OpenStack names, across
+  Nova (`instances`, `cores`, `ram`, `key_pairs`, `server_groups`), Cinder
+  (`volumes`, `gigabytes`, `snapshots`, `backups`) and Neutron (`network`,
+  `subnet`, `port`, `router`, `floatingip`, `security_group`,
+  `security_group_rule`).
+- **`ports`** are created before servers with the fixed IPs and security
+  groups given. A server lists them under `ports` and binds them, as
+  `--nic port-id=` does. When the server names no security groups of its own,
+  it reports its ports' groups.
+- **`boot_volume`** attaches a volume to the server as `/dev/vda` and marks it
+  bootable; such a server needs no `image`, and Nova reports its image as `""`.
+  `image` on a volume records the image it was made from and also makes it
+  bootable.
+- **`floating_ips`** take a fixed `address` and a `port` to associate with.
+  They are created after the servers, so `server:` (the server's first port)
+  works as well.
+- **`flavors`** and **`volume_types`** replace an emulator default of the same
+  name when no server or volume uses it yet. The emulator starts with `m1.tiny`
+  to `m1.xlarge` under IDs `1` to `5`, and with an `ssd` volume type; a preset
+  can give those names its own IDs and sizes without two objects sharing a
+  name.
+- **Security group names** are looked up within the project, so every project
+  can have its own `default`.
+
+A load fails a row, naming it, when its ID is taken by another object, when
+an object of the same name already exists under another ID, or when a
+reference does not resolve. Reloading a preset over its own objects changes
+nothing. Persisted state (`--persist-db`) keeps the IDs.
+
 In Kubernetes the same flags are surfaced as the `preset.name` and `customPreset.{enabled,yaml}` chart values — see [Kubernetes Deployment](./kubernetes.md).
 
 ## Related Documentation

@@ -81,7 +81,11 @@ class PresetLoader:
             "pools": {},
             "groups": {},
             "volume_types": {},
+            "ports": {},
         }
+        # Servers booting from a volume, attached once Cinder has created it:
+        # (server ID, server name, volume name or ID).
+        self._boot_volumes: list[tuple[str, str, str]] = []
 
     def list_available_presets(self) -> list[dict[str, str]]:
         """List all available built-in presets.
@@ -196,6 +200,7 @@ class PresetLoader:
         # Reset resource map
         for key in self._resource_map:
             self._resource_map[key] = {}
+        self._boot_volumes = []
 
         # Build initial resource map from existing resources
         self._build_existing_resource_map()
@@ -217,13 +222,16 @@ class PresetLoader:
             # 5. Cinder resources (volumes, snapshots)
             self._apply_cinder(config.cinder, result)
 
-            # 6. Octavia resources (load balancers, listeners, pools)
+            # 6. Floating IPs, now that their ports and servers exist
+            self._apply_floating_ips(config.neutron, result)
+
+            # 7. Octavia resources (load balancers, listeners, pools)
             self._apply_octavia(config.octavia, result)
 
-            # 7. Swift accounts and containers
+            # 8. Swift accounts and containers
             self._apply_swift(config.swift, result)
 
-            # 8. Federation wiring and the embedded OpenID Provider
+            # 9. Federation wiring and the embedded OpenID Provider
             self._apply_federation(config.federation, result)
 
         except Exception as e:
@@ -253,7 +261,7 @@ class PresetLoader:
 
         # Security groups
         for sg in self.db.list_security_groups():
-            self._resource_map["security_groups"][sg.name] = sg.id
+            self._resource_map["security_groups"][self._sg_key(sg.project_id, sg.name)] = sg.id
 
         # Routers
         for router in self.db.list_routers():
@@ -287,6 +295,9 @@ class PresetLoader:
         if not project_name:
             return self.db._default_project_id
 
+        if self.db.get_project(project_name) is not None:
+            return project_name
+
         # Check resource map first
         if project_name in self._resource_map["projects"]:
             return self._resource_map["projects"][project_name]
@@ -315,7 +326,9 @@ class PresetLoader:
         return self.db._default_user_id
 
     def _resolve_network_id(self, network_name: str) -> str | None:
-        """Resolve a network name to ID."""
+        """Resolve a network name or ID to its ID."""
+        if self.db.get_network(network_name) is not None:
+            return network_name
         if network_name in self._resource_map["networks"]:
             return self._resource_map["networks"][network_name]
 
@@ -327,7 +340,9 @@ class PresetLoader:
         return None
 
     def _resolve_subnet_id(self, subnet_name: str) -> str | None:
-        """Resolve a subnet name to ID."""
+        """Resolve a subnet name or ID to its ID."""
+        if self.db.get_subnet(subnet_name) is not None:
+            return subnet_name
         if subnet_name in self._resource_map["subnets"]:
             return self._resource_map["subnets"][subnet_name]
 
@@ -339,20 +354,31 @@ class PresetLoader:
         return None
 
     def _resolve_security_group_id(self, sg_name: str, project_id: str) -> str | None:
-        """Resolve a security group name to ID."""
-        if sg_name in self._resource_map["security_groups"]:
-            return self._resource_map["security_groups"][sg_name]
+        """Resolve a security group name in a project, or an ID, to its ID.
+
+        Names are looked up within the project: every project has its own
+        ``default`` group, and presets reuse names such as ``ssh`` across
+        projects.
+        """
+        by_id = self.db.get_security_group(sg_name)
+        if by_id is not None and by_id.project_id == project_id:
+            return sg_name
+        key = self._sg_key(project_id, sg_name)
+        if key in self._resource_map["security_groups"]:
+            return self._resource_map["security_groups"][key]
 
         sgs = self.db.list_security_groups(project_id=project_id)
         for sg in sgs:
             if sg.name == sg_name:
-                self._resource_map["security_groups"][sg_name] = sg.id
+                self._resource_map["security_groups"][key] = sg.id
                 return sg.id
 
         return None
 
     def _resolve_server_id(self, server_name: str) -> str | None:
-        """Resolve a server name to ID."""
+        """Resolve a server name or ID to its ID."""
+        if self.db.get_server(server_name) is not None:
+            return server_name
         if server_name in self._resource_map["servers"]:
             return self._resource_map["servers"][server_name]
 
@@ -364,7 +390,9 @@ class PresetLoader:
         return None
 
     def _resolve_image_id(self, image_name: str) -> str | None:
-        """Resolve an image name to ID."""
+        """Resolve an image name or ID to its ID."""
+        if self.db.get_glance_image(image_name) is not None:
+            return image_name
         if image_name in self._resource_map["images"]:
             return self._resource_map["images"][image_name]
 
@@ -388,7 +416,9 @@ class PresetLoader:
         return None
 
     def _resolve_volume_id(self, volume_name: str) -> str | None:
-        """Resolve a volume name to ID."""
+        """Resolve a volume name or ID to its ID."""
+        if self.db.get_volume(volume_name) is not None:
+            return volume_name
         if volume_name in self._resource_map["volumes"]:
             return self._resource_map["volumes"][volume_name]
 
@@ -398,6 +428,39 @@ class PresetLoader:
                 self._resource_map["volumes"][volume_name] = volume.id
                 return volume.id
 
+        return None
+
+    @staticmethod
+    def _sg_key(project_id: str, name: str) -> str:
+        return f"{project_id}/{name}"
+
+    @staticmethod
+    def _id_conflict(
+        kind: str, name: str, existing_id: str, wanted_id: str | None, result: PresetResult
+    ) -> bool:
+        """Whether an object of this name exists under another ID than the preset's.
+
+        Reloading a preset over its own objects is fine; finding the name taken
+        by an object with a different ID means the cloud cannot match the
+        preset, so the row fails instead of silently reusing the other object.
+        """
+        if wanted_id is None or wanted_id == existing_id:
+            return False
+        result.errors.append(
+            f"{kind} '{name}' already exists with ID {existing_id}, not {wanted_id}"
+        )
+        return True
+
+    def _resolve_port_id(self, port_ref: str) -> str | None:
+        """Resolve a port name or ID to its ID."""
+        if self.db.get_port(port_ref) is not None:
+            return port_ref
+        if port_ref in self._resource_map["ports"]:
+            return self._resource_map["ports"][port_ref]
+        for port in self.db.list_ports():
+            if port.name == port_ref:
+                self._resource_map["ports"][port_ref] = port.id
+                return port.id
         return None
 
     def _apply_keystone(self, config: KeystoneConfig, result: PresetResult) -> None:
@@ -526,15 +589,19 @@ class PresetLoader:
             return self.db.get_project(self._resource_map["projects"][cfg.name])
 
         try:
+            if cfg.id and self.db.get_project(cfg.id) is not None:
+                raise ValueError(f"a project with ID {cfg.id} already exists")
             domain = self.db.get_domain_by_name(cfg.domain)
             project = self.db.create_project(
                 name=cfg.name,
                 domain_id=domain.id if domain else cfg.domain,
                 description=cfg.description,
                 tags=cfg.tags,
+                project_id=cfg.id,
             )
             self._resource_map["projects"][cfg.name] = project.id
             logger.info(f"Created project: {cfg.name} ({project.id})")
+            self._apply_quotas(project.id, cfg.name, cfg.quotas, result)
             return project
         except Exception as e:
             result.errors.append(f"Failed to create project '{cfg.name}': {e}")
@@ -560,12 +627,15 @@ class PresetLoader:
             return self.db.get_user(self._resource_map["users"][cfg.name])
 
         try:
+            if cfg.id and self.db.get_user(cfg.id) is not None:
+                raise ValueError(f"a user with ID {cfg.id} already exists")
             user = self.db.create_user(
                 name=cfg.name,
                 password=cfg.password,
                 domain_id=domain_id,
                 email=cfg.email or f"{cfg.name}@example.com",
                 default_project_id=project_id,
+                user_id=cfg.id,
             )
             self._resource_map["users"][cfg.name] = user.id
             logger.info(f"Created user: {cfg.name} ({user.id})")
@@ -581,6 +651,46 @@ class PresetLoader:
         except Exception as e:
             result.errors.append(f"Failed to create user '{cfg.name}': {e}")
             return None
+
+    # Which service owns each quota key a preset may set.
+    _NOVA_QUOTAS = frozenset({"instances", "cores", "ram", "key_pairs", "server_groups"})
+    _CINDER_QUOTAS = frozenset({"volumes", "gigabytes", "snapshots", "backups"})
+    _NEUTRON_QUOTAS = frozenset(
+        {
+            "network",
+            "subnet",
+            "port",
+            "router",
+            "floatingip",
+            "security_group",
+            "security_group_rule",
+        }
+    )
+
+    def _apply_quotas(
+        self, project_id: str, project_name: str, quotas: dict[str, int], result: PresetResult
+    ) -> None:
+        """Set a project's quota limits, each through the service that owns it."""
+        unknown = sorted(
+            set(quotas) - self._NOVA_QUOTAS - self._CINDER_QUOTAS - self._NEUTRON_QUOTAS
+        )
+        if unknown:
+            result.errors.append(f"Project '{project_name}': unknown quota keys {unknown}")
+        nova = {k: v for k, v in quotas.items() if k in self._NOVA_QUOTAS}
+        cinder = {k: v for k, v in quotas.items() if k in self._CINDER_QUOTAS}
+        neutron = {k: v for k, v in quotas.items() if k in self._NEUTRON_QUOTAS}
+        if nova:
+            self.db.update_nova_quota(project_id, **nova)
+        if cinder:
+            self.db.update_cinder_quota(
+                project_id,
+                volumes=cinder.get("volumes"),
+                gigabytes=cinder.get("gigabytes"),
+                snapshots=cinder.get("snapshots"),
+                backups=cinder.get("backups"),
+            )
+        if neutron:
+            self.db.update_neutron_quota(project_id, **neutron)
 
     def _apply_glance(self, config: GlanceConfig, result: PresetResult) -> None:
         """Apply Glance resources."""
@@ -612,6 +722,7 @@ class PresetLoader:
                     architecture=image_cfg.architecture,
                     os_distro=image_cfg.os_distro,
                     os_version=image_cfg.os_version,
+                    image_id=image_cfg.id,
                 )
                 self._resource_map["images"][image_cfg.name] = image.id
                 count += 1
@@ -643,20 +754,89 @@ class PresetLoader:
             if router:
                 count += 1
 
-        # 4. Create floating IPs
-        for fip_cfg in config.floating_ips:
-            fip = self._create_floating_ip(fip_cfg, result)
-            if fip:
+        # 4. Create ports, unbound; servers bind them in the Nova step.
+        for port_cfg in config.ports:
+            if self._create_port(port_cfg, result):
                 count += 1
 
+        # Floating IPs come after the servers (see _apply_preset), which
+        # they may be associated with.
         result.resources_created["neutron"] = count
+
+    def _apply_floating_ips(self, config: NeutronConfig, result: PresetResult) -> None:
+        """Create floating IPs, once the ports and servers they go to exist."""
+        count = 0
+        for fip_cfg in config.floating_ips:
+            if self._create_floating_ip(fip_cfg, result):
+                count += 1
+        result.resources_created["neutron"] = result.resources_created.get("neutron", 0) + count
+
+    def _create_port(self, cfg: Any, result: PresetResult) -> Any | None:
+        """Create an unbound port with the fixed IPs and security groups given."""
+        if cfg.id and self.db.get_port(cfg.id) is not None:
+            logger.debug(f"Port '{cfg.name}' ({cfg.id}) already exists, skipping")
+            return self.db.get_port(cfg.id)
+        if cfg.name in self._resource_map["ports"]:
+            port_id = self._resource_map["ports"][cfg.name]
+            if self._id_conflict("Port", cfg.name, port_id, cfg.id, result):
+                return None
+            return self.db.get_port(port_id)
+
+        project_id = self._resolve_project_id(cfg.project)
+        network_id = self._resolve_network_id(cfg.network)
+        if not network_id:
+            result.errors.append(f"Port '{cfg.name}': network '{cfg.network}' not found")
+            return None
+
+        fixed_ips = []
+        for ip_cfg in cfg.fixed_ips:
+            subnet_id = self._resolve_subnet_id(ip_cfg.subnet)
+            if not subnet_id:
+                result.errors.append(f"Port '{cfg.name}': subnet '{ip_cfg.subnet}' not found")
+                return None
+            fixed_ip = {"subnet_id": subnet_id}
+            if ip_cfg.ip_address:
+                fixed_ip["ip_address"] = ip_cfg.ip_address
+            fixed_ips.append(fixed_ip)
+
+        security_groups = []
+        for sg_ref in cfg.security_groups:
+            sg_id = self._resolve_security_group_id(sg_ref, project_id)
+            if not sg_id:
+                result.errors.append(f"Port '{cfg.name}': security group '{sg_ref}' not found")
+                return None
+            security_groups.append(sg_id)
+
+        try:
+            port = self.db.create_port(
+                network_id=network_id,
+                project_id=project_id,
+                name=cfg.name,
+                description=cfg.description,
+                mac_address=cfg.mac_address,
+                fixed_ips=fixed_ips or None,
+                security_groups=security_groups or None,
+                validate_fixed_ips=bool(fixed_ips),
+                port_id=cfg.id,
+            )
+            if port is None:
+                result.errors.append(f"Failed to create port '{cfg.name}'")
+                return None
+            self._resource_map["ports"][cfg.name] = port.id
+            logger.info(f"Created port: {cfg.name} ({port.id})")
+            return port
+        except Exception as e:
+            result.errors.append(f"Failed to create port '{cfg.name}': {e}")
+            return None
 
     def _create_network(self, cfg: NetworkConfig, result: PresetResult) -> tuple[Any | None, int]:
         """Create a network and its subnets."""
         # Skip if already exists
         if cfg.name in self._resource_map["networks"]:
-            logger.debug(f"Network '{cfg.name}' already exists, skipping")
             network_id = self._resource_map["networks"][cfg.name]
+            if self._id_conflict("Network", cfg.name, network_id, cfg.id, result):
+                return None, 0
+            logger.debug(f"Network '{cfg.name}' already exists, skipping")
             return self.db.get_network(network_id), 0
 
         project_id = self._resolve_project_id(cfg.project)
@@ -667,6 +847,7 @@ class PresetLoader:
                 project_id=project_id,
                 shared=cfg.shared,
                 external=cfg.external,
+                network_id=cfg.id,
             )
             self._resource_map["networks"][cfg.name] = network.id
             logger.info(f"Created network: {cfg.name} ({network.id})")
@@ -692,8 +873,11 @@ class PresetLoader:
     ) -> Any | None:
         """Create a subnet."""
         if cfg.name in self._resource_map["subnets"]:
+            subnet_id = self._resource_map["subnets"][cfg.name]
+            if self._id_conflict("Subnet", cfg.name, subnet_id, cfg.id, result):
+                return None
             logger.debug(f"Subnet '{cfg.name}' already exists, skipping")
-            return self.db.get_subnet(self._resource_map["subnets"][cfg.name])
+            return self.db.get_subnet(subnet_id)
 
         try:
             allocation_pools = None
@@ -712,6 +896,7 @@ class PresetLoader:
                 enable_dhcp=cfg.enable_dhcp,
                 ipv6_ra_mode=cfg.ipv6_ra_mode,
                 ipv6_address_mode=cfg.ipv6_address_mode,
+                subnet_id=cfg.id,
             )
             if subnet:
                 self._resource_map["subnets"][cfg.name] = subnet.id
@@ -727,6 +912,10 @@ class PresetLoader:
 
         # Check if exists
         existing_id = self._resolve_security_group_id(cfg.name, project_id)
+        if existing_id and self._id_conflict(
+            "Security group", cfg.name, existing_id, cfg.id, result
+        ):
+            return None
         if existing_id:
             logger.debug(f"Security group '{cfg.name}' already exists, skipping")
             return self.db.get_security_group(existing_id)
@@ -736,8 +925,9 @@ class PresetLoader:
                 name=cfg.name,
                 project_id=project_id,
                 description=cfg.description,
+                security_group_id=cfg.id,
             )
-            self._resource_map["security_groups"][cfg.name] = sg.id
+            self._resource_map["security_groups"][self._sg_key(project_id, cfg.name)] = sg.id
             logger.info(f"Created security group: {cfg.name} ({sg.id})")
 
             # Create rules
@@ -766,8 +956,11 @@ class PresetLoader:
     def _create_router(self, cfg: RouterConfig, result: PresetResult) -> Any | None:
         """Create a router and attach interfaces."""
         if cfg.name in self._resource_map["routers"]:
+            router_id = self._resource_map["routers"][cfg.name]
+            if self._id_conflict("Router", cfg.name, router_id, cfg.id, result):
+                return None
             logger.debug(f"Router '{cfg.name}' already exists, skipping")
-            return self.db.get_router(self._resource_map["routers"][cfg.name])
+            return self.db.get_router(router_id)
 
         project_id = self._resolve_project_id(cfg.project)
 
@@ -782,6 +975,7 @@ class PresetLoader:
                 name=cfg.name,
                 project_id=project_id,
                 external_gateway_info=external_gateway_info,
+                router_id=cfg.id,
             )
             self._resource_map["routers"][cfg.name] = router.id
             logger.info(f"Created router: {cfg.name} ({router.id})")
@@ -805,7 +999,12 @@ class PresetLoader:
             return None
 
     def _create_floating_ip(self, cfg: FloatingIPConfig, result: PresetResult) -> Any | None:
-        """Create a floating IP."""
+        """Create a floating IP, and associate it with a port or a server's first port."""
+        label = cfg.address or cfg.id or cfg.floating_network
+        if cfg.id and self.db.get_floating_ip(cfg.id) is not None:
+            logger.debug(f"Floating IP {label} already exists, skipping")
+            return self.db.get_floating_ip(cfg.id)
+
         project_id = self._resolve_project_id(cfg.project)
         network_id = self._resolve_network_id(cfg.floating_network)
 
@@ -813,39 +1012,41 @@ class PresetLoader:
             result.errors.append(f"Floating IP: network '{cfg.floating_network}' not found")
             return None
 
+        port_id = None
+        if cfg.port:
+            port_id = self._resolve_port_id(cfg.port)
+            if not port_id:
+                result.errors.append(f"Floating IP {label}: port '{cfg.port}' not found")
+                return None
+        elif cfg.server:
+            server_id = self._resolve_server_id(cfg.server)
+            ports = self.db.list_ports(device_id=server_id) if server_id else []
+            if not ports:
+                result.errors.append(f"Floating IP {label}: server '{cfg.server}' has no port")
+                return None
+            port_id = ports[0].id
+
         try:
             fip = self.db.create_floating_ip(
                 floating_network_id=network_id,
                 project_id=project_id,
+                floating_ip_address=cfg.address,
+                floatingip_id=cfg.id,
             )
             if not fip:
-                result.errors.append("Failed to create floating IP: creation returned None")
+                result.errors.append(
+                    f"Failed to create floating IP {label}: creation returned None"
+                )
                 return None
 
             logger.info(f"Created floating IP: {fip.floating_ip_address} ({fip.id})")
 
-            # Associate with server if specified
-            if cfg.server:
-                server_id = self._resolve_server_id(cfg.server)
-                if server_id:
-                    server = self.db.get_server(server_id)
-                    if server and server.addresses:
-                        # Get first port from server
-                        for net_name, addrs in server.addresses.items():
-                            if addrs:
-                                # Find the port
-                                ports = self.db.list_ports(device_id=server_id)
-                                if ports:
-                                    self.db.update_floating_ip(
-                                        fip.id,
-                                        project_id=project_id,
-                                        port_id=ports[0].id,
-                                    )
-                                    break
+            if port_id:
+                self.db.update_floating_ip(fip.id, project_id=project_id, port_id=port_id)
 
             return fip
         except Exception as e:
-            result.errors.append(f"Failed to create floating IP: {e}")
+            result.errors.append(f"Failed to create floating IP {label}: {e}")
             return None
 
     def _apply_nova(self, config: NovaConfig, result: PresetResult) -> None:
@@ -857,6 +1058,11 @@ class PresetLoader:
             if self._create_keypair(kp_cfg, result):
                 count += 1
 
+        # Flavors before the servers that use them
+        for flavor_cfg in config.flavors:
+            if self._create_flavor(flavor_cfg, result):
+                count += 1
+
         # Create servers
         for server_cfg in config.servers:
             server = self._create_server(server_cfg, result)
@@ -864,6 +1070,46 @@ class PresetLoader:
                 count += 1
 
         result.resources_created["nova"] = count
+
+    def _create_flavor(self, cfg: Any, result: PresetResult) -> Any | None:
+        """Create a flavor, replacing an unused one of the same name.
+
+        The emulator starts with the standard ``m1.*`` flavors under IDs 1-5.
+        A preset mirroring a cloud gives those names other IDs and sizes, and
+        two flavors sharing a name would make every lookup by name ambiguous.
+        """
+        if cfg.id and self.db.get_flavor(cfg.id) is not None:
+            logger.debug(f"Flavor '{cfg.name}' ({cfg.id}) already exists, skipping")
+            return self.db.get_flavor(cfg.id)
+        for existing in self.db.list_flavors():
+            if existing.name != cfg.name:
+                continue
+            if cfg.id is None:
+                logger.debug(f"Flavor '{cfg.name}' already exists, skipping")
+                return existing
+            if any(server.flavor_id == existing.id for server in self.db.list_servers()):
+                result.errors.append(
+                    f"Flavor '{cfg.name}' already exists with ID {existing.id}, "
+                    f"which a server uses, not {cfg.id}"
+                )
+                return None
+            self.db.delete_flavor(existing.id)
+        try:
+            flavor = self.db.create_flavor(
+                name=cfg.name,
+                vcpus=cfg.vcpus,
+                ram=cfg.ram,
+                disk=cfg.disk,
+                flavor_id=cfg.id,
+                ephemeral=cfg.ephemeral,
+                swap=cfg.swap,
+                is_public=cfg.is_public,
+            )
+            logger.info(f"Created flavor: {cfg.name} ({flavor.id})")
+            return flavor
+        except Exception as e:
+            result.errors.append(f"Failed to create flavor '{cfg.name}': {e}")
+            return None
 
     def _create_keypair(self, cfg: Any, result: PresetResult) -> Any | None:
         """Create a keypair."""
@@ -884,8 +1130,11 @@ class PresetLoader:
     def _create_server(self, cfg: ServerConfig, result: PresetResult) -> Any | None:
         """Create a server."""
         if cfg.name in self._resource_map["servers"]:
+            server_id = self._resource_map["servers"][cfg.name]
+            if self._id_conflict("Server", cfg.name, server_id, cfg.id, result):
+                return None
             logger.debug(f"Server '{cfg.name}' already exists, skipping")
-            return self.db.get_server(self._resource_map["servers"][cfg.name])
+            return self.db.get_server(server_id)
 
         project_id = self._resolve_project_id(cfg.project)
 
@@ -895,10 +1144,17 @@ class PresetLoader:
             result.errors.append(f"Server '{cfg.name}': flavor '{cfg.flavor}' not found")
             return None
 
-        # Resolve image
-        image_id = self._resolve_image_id(cfg.image)
-        if not image_id:
-            result.errors.append(f"Server '{cfg.name}': image '{cfg.image}' not found")
+        # Resolve image. A server booted from a volume has none: Nova reports
+        # its image as "".
+        image_id = ""
+        if cfg.image:
+            resolved_image = self._resolve_image_id(cfg.image)
+            if not resolved_image:
+                result.errors.append(f"Server '{cfg.name}': image '{cfg.image}' not found")
+                return None
+            image_id = resolved_image
+        elif not cfg.boot_volume:
+            result.errors.append(f"Server '{cfg.name}': needs an image or a boot_volume")
             return None
 
         # Build networks list
@@ -911,13 +1167,30 @@ class PresetLoader:
             network_id = self._resolve_network_id(net_name)
             if network_id:
                 networks.append({"uuid": network_id})
+        port_sg_ids: list[str] = []
+        for port_ref in cfg.ports:
+            port_id = self._resolve_port_id(port_ref)
+            if not port_id:
+                result.errors.append(f"Server '{cfg.name}': port '{port_ref}' not found")
+                return None
+            networks.append({"port": port_id})
+            port = self.db.get_port(port_id)
+            for port_sg_id in port.security_groups if port else []:
+                if port_sg_id not in port_sg_ids:
+                    port_sg_ids.append(port_sg_id)
 
-        # Build security groups list
+        # Build security groups list. A server on declared ports and no groups
+        # of its own reports its ports' groups, as Nova does.
         security_groups = []
         for sg_name in cfg.security_groups:
             sg_id = self._resolve_security_group_id(sg_name, project_id)
             if sg_id:
                 security_groups.append({"name": sg_name})
+        if not security_groups:
+            for port_sg_id in port_sg_ids:
+                sg = self.db.get_security_group(port_sg_id)
+                if sg is not None:
+                    security_groups.append({"name": sg.name})
         if not security_groups:
             security_groups = [{"name": "default"}]
 
@@ -932,8 +1205,11 @@ class PresetLoader:
                 security_groups=security_groups,
                 availability_zone=cfg.availability_zone or "nova",
                 networks=networks if networks else None,
+                server_id=cfg.id,
             )
             self._resource_map["servers"][cfg.name] = server.id
+            if cfg.boot_volume:
+                self._boot_volumes.append((server.id, cfg.name, cfg.boot_volume))
             logger.info(f"Created server: {cfg.name} ({server.id})")
             return server
         except Exception as e:
@@ -947,21 +1223,40 @@ class PresetLoader:
         # Volume types come first: per-volume-type quota keys are validated
         # against them, and volumes may reference them by name.
         for vtype_cfg in config.volume_types:
-            if self.db.get_volume_type_by_name(vtype_cfg.name) is None:
+            existing_type = self.db.get_volume_type_by_name(vtype_cfg.name)
+            if existing_type is not None:
+                # Like flavors: the emulator's own types (``ssd`` among them)
+                # give way to the preset's when no volume uses them yet.
+                in_use = any(v.volume_type == existing_type.name for v in self.db.list_volumes())
+                if vtype_cfg.id is None or vtype_cfg.id == existing_type.id or in_use:
+                    self._id_conflict(
+                        "Volume type", vtype_cfg.name, existing_type.id, vtype_cfg.id, result
+                    )
+                    continue
+                self.db.delete_volume_type(existing_type.id)
+            try:
                 vtype = self.db.create_volume_type(
                     name=vtype_cfg.name,
                     description=vtype_cfg.description,
                     is_public=vtype_cfg.is_public,
                     extra_specs=vtype_cfg.extra_specs,
+                    volume_type_id=vtype_cfg.id,
                 )
-                self._resource_map["volume_types"][vtype_cfg.name] = vtype.id
-                count += 1
+            except Exception as e:
+                result.errors.append(f"Failed to create volume type '{vtype_cfg.name}': {e}")
+                continue
+            self._resource_map["volume_types"][vtype_cfg.name] = vtype.id
+            count += 1
 
         # Create volumes
         for volume_cfg in config.volumes:
             volume = self._create_volume(volume_cfg, result)
             if volume:
                 count += 1
+
+        # Servers that boot from a volume get it as /dev/vda
+        for server_id, server_name, volume_ref in self._boot_volumes:
+            self._attach_boot_volume(server_id, server_name, volume_ref, result)
 
         # Create snapshots
         for snapshot_cfg in config.snapshots:
@@ -973,11 +1268,21 @@ class PresetLoader:
     def _create_volume(self, cfg: VolumeConfig, result: PresetResult) -> Any | None:
         """Create a volume."""
         if cfg.name in self._resource_map["volumes"]:
+            volume_id = self._resource_map["volumes"][cfg.name]
+            if self._id_conflict("Volume", cfg.name, volume_id, cfg.id, result):
+                return None
             logger.debug(f"Volume '{cfg.name}' already exists, skipping")
-            return self.db.get_volume(self._resource_map["volumes"][cfg.name])
+            return self.db.get_volume(volume_id)
 
         project_id = self._resolve_project_id(cfg.project)
         user_id = self.db._default_user_id
+
+        image_id = None
+        if cfg.image:
+            image_id = self._resolve_image_id(cfg.image)
+            if not image_id:
+                result.errors.append(f"Volume '{cfg.name}': image '{cfg.image}' not found")
+                return None
 
         try:
             volume = self.db.create_volume(
@@ -987,26 +1292,54 @@ class PresetLoader:
                 user_id=user_id,
                 description=cfg.description,
                 volume_type=cfg.volume_type,
+                image_id=image_id,
+                volume_id=cfg.id,
             )
             self._resource_map["volumes"][cfg.name] = volume.id
             logger.info(f"Created volume: {cfg.name} ({volume.id})")
+            if cfg.bootable and not volume.bootable:
+                self.db.set_volume_bootable(volume.id, True)
 
             # Attach to server if specified
             if cfg.attach_to:
                 server_id = self._resolve_server_id(cfg.attach_to)
+                if not server_id:
+                    result.errors.append(f"Volume '{cfg.name}': server '{cfg.attach_to}' not found")
                 if server_id:
-                    self.db.attach_volume(
-                        volume_id=volume.id,
-                        server_id=server_id,
-                        project_id=project_id,
-                        device=cfg.device or "/dev/vdb",
-                    )
+                    self._attach(volume.id, server_id, project_id, cfg.device or "/dev/vdb")
                     logger.debug(f"Attached volume '{cfg.name}' to server '{cfg.attach_to}'")
 
             return volume
         except Exception as e:
             result.errors.append(f"Failed to create volume '{cfg.name}': {e}")
             return None
+
+    def _attach(self, volume_id: str, server_id: str, project_id: str, device: str) -> None:
+        """Attach a volume as the attach API does: on both the Nova and the Cinder side."""
+        self.db.attach_volume_to_server(server_id=server_id, volume_id=volume_id, device=device)
+        self.db.attach_volume(
+            volume_id=volume_id, server_id=server_id, project_id=project_id, device=device
+        )
+
+    def _attach_boot_volume(
+        self, server_id: str, server_name: str, volume_ref: str, result: PresetResult
+    ) -> None:
+        """Attach a server's boot volume as /dev/vda and mark it bootable."""
+        volume_id = self._resolve_volume_id(volume_ref)
+        volume = self.db.get_volume(volume_id) if volume_id else None
+        if volume is None:
+            result.errors.append(f"Server '{server_name}': boot volume '{volume_ref}' not found")
+            return
+        if not any(a.server_id == server_id for a in volume.attachments):
+            try:
+                self._attach(volume.id, server_id, volume.project_id, "/dev/vda")
+            except Exception as e:
+                result.errors.append(
+                    f"Server '{server_name}': failed to attach boot volume '{volume_ref}': {e}"
+                )
+                return
+        if not volume.bootable:
+            self.db.set_volume_bootable(volume.id, True)
 
     def _create_snapshot(self, cfg: Any, result: PresetResult) -> Any | None:
         """Create a volume snapshot."""
