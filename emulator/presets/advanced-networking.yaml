@@ -1,0 +1,200 @@
+# Networking a real cloud has, for clients that manage tenants' networks:
+#   - net-team owns a provider VLAN network (shared-services), shared with
+#     app-a through RBAC, and an external network (public) that app-a may use
+#     for router gateways through an access_as_external policy only;
+#   - app-a has an IPv6-only SLAAC network (port addresses come from the MAC),
+#     groups that admit each other (web <- lb, lb <- lb), an IPv6 rule, a port
+#     with an allowed address pair, one without port security, and a router on
+#     a port with a static route;
+#   - app-b has a dual-stack network (IPv4 with host routes, DHCPv6 stateful);
+#   - net-team's monitoring group is shared with every project.
+# Every object has a fixed ID, so tests and clients can refer to them.
+name: advanced-networking
+description: Three projects with RBAC-shared networks and security groups, a provider VLAN, an IPv6-only
+  SLAAC network, a dual-stack network, groups that admit each other, and a router on a port with static
+  routes
+keystone:
+  projects:
+  - name: net-team
+    id: tenant-net
+  - name: app-a
+    id: tenant-a
+    users:
+    - name: app-a-user
+      password: demo
+      roles:
+      - member
+  - name: app-b
+    id: tenant-b
+    users:
+    - name: app-b-user
+      password: demo
+      roles:
+      - member
+glance:
+  images:
+  - name: debian-12
+    id: image-debian
+neutron:
+  networks:
+  - name: public
+    id: net-public
+    project: net-team
+    subnets:
+    - name: public-v4
+      id: subnet-public-v4
+      cidr: 198.51.100.0/24
+      enable_dhcp: false
+  - name: shared-services
+    id: net-shared
+    project: net-team
+    description: Directory and backup services
+    mtu: 9000
+    provider_network_type: vlan
+    provider_physical_network: physnet1
+    provider_segmentation_id: 120
+    subnets:
+    - name: shared-v4
+      id: subnet-shared-v4
+      cidr: 10.50.0.0/24
+  - name: v6-only
+    id: net-v6
+    project: app-a
+    subnets:
+    - name: v6-slaac
+      id: subnet-v6
+      cidr: 2001:db8:10::/64
+      ip_version: 6
+      ipv6_ra_mode: slaac
+      ipv6_address_mode: slaac
+  - name: app-a-net
+    id: net-a
+    project: app-a
+    subnets:
+    - name: app-a-v4
+      id: subnet-a-v4
+      cidr: 192.168.50.0/24
+  - name: dual-stack
+    id: net-dual
+    project: app-b
+    subnets:
+    - name: dual-v4
+      id: subnet-dual-v4
+      cidr: 10.20.0.0/24
+      host_routes:
+      - destination: 10.99.0.0/16
+        nexthop: 10.20.0.254
+    - name: dual-v6
+      id: subnet-dual-v6
+      cidr: 2001:db8:20::/64
+      ip_version: 6
+      ipv6_ra_mode: dhcpv6-stateful
+      ipv6_address_mode: dhcpv6-stateful
+  security_groups:
+  - name: default
+    id: sg-a-default
+    project: app-a
+    rules:
+    - id: rule-a-egress-v4
+      direction: egress
+      ethertype: IPv4
+  - name: web
+    id: sg-a-web
+    project: app-a
+    rules:
+    - id: rule-web-from-lb
+      protocol: tcp
+      port_range_min: 8080
+      port_range_max: 8080
+      remote_group: lb
+    - id: rule-web-https-v6
+      ethertype: IPv6
+      protocol: tcp
+      port_range_min: 443
+      port_range_max: 443
+      remote_ip_prefix: ::/0
+  - name: lb
+    id: sg-a-lb
+    project: app-a
+    rules:
+    - id: rule-lb-self
+      remote_group: lb
+  - name: monitoring
+    id: sg-net-monitoring
+    project: net-team
+    rules:
+    - protocol: tcp
+      port_range_min: 9100
+      port_range_max: 9100
+      remote_ip_prefix: 10.50.0.0/24
+  ports:
+  - name: web-v6
+    id: port-web-v6
+    network: v6-only
+    project: app-a
+    mac_address: fa:16:3e:00:60:01
+    fixed_ips:
+    - subnet: v6-slaac
+      ip_address: 2001:db8:10:0:f816:3eff:fe00:6001
+    security_groups:
+    - web
+  - name: lb-1
+    id: port-lb-1
+    network: app-a-net
+    project: app-a
+    fixed_ips:
+    - subnet: app-a-v4
+      ip_address: 192.168.50.11
+    security_groups:
+    - lb
+    allowed_address_pairs:
+    - ip_address: 192.168.50.100
+  - name: appliance
+    id: port-appliance
+    network: app-a-net
+    project: app-a
+    port_security_enabled: false
+  - name: router-a-net
+    id: port-router-a
+    network: app-a-net
+    project: app-a
+    fixed_ips:
+    - subnet: app-a-v4
+      ip_address: 192.168.50.1
+  - name: dual-1
+    id: port-dual-1
+    network: dual-stack
+    project: app-b
+  routers:
+  - name: router-a
+    id: router-a
+    project: app-a
+    external_network: public
+    interfaces:
+    - subnet: v6-slaac
+    - port: router-a-net
+    routes:
+    - destination: 10.99.0.0/16
+      nexthop: 192.168.50.254
+  rbac_policies:
+  - id: rbac-shared-to-a
+    object: shared-services
+    target_project: app-a
+  - id: rbac-public-external-a
+    object: public
+    action: access_as_external
+    target_project: app-a
+  - id: rbac-monitoring-to-all
+    object_type: security_group
+    object: monitoring
+    project: net-team
+    target_project: '*'
+nova:
+  servers:
+  - name: web-v6
+    id: instance-web-v6
+    project: app-a
+    flavor: m1.small
+    image: debian-12
+    ports:
+    - web-v6

@@ -6837,6 +6837,7 @@ class Database:
         remote_ip_prefix: str | None = None,
         remote_group_id: str | None = None,
         description: str = "",
+        security_group_rule_id: str | None = None,
     ) -> SecurityGroupRule | None:
         """Create a new security group rule.
 
@@ -6865,7 +6866,9 @@ class Database:
                 return None
 
             rule = SecurityGroupRule(
-                id=str(uuid4()),
+                id=self._claim_id(
+                    self._security_group_rules, security_group_rule_id, "security group rule"
+                ),
                 security_group_id=security_group_id,
                 direction=direction,
                 ethertype=ethertype,
@@ -7666,10 +7669,12 @@ class Database:
         target_project: str,
         project_id: str,
         action: str = "access_as_shared",
+        rbac_policy_id: str | None = None,
     ) -> RbacPolicy:
         """Create a new RBAC policy."""
         with self._lock:
             policy = RbacPolicy(
+                id=self._claim_id(self._rbac_policies, rbac_policy_id, "RBAC policy"),
                 object_type=object_type,
                 object_id=object_id,
                 target_project=target_project,

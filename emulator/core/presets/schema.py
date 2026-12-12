@@ -6,11 +6,17 @@ from pydantic import BaseModel, Field
 class SecurityGroupRuleConfig(BaseModel):
     """Configuration for a security group rule."""
 
+    #: Fixed ID; a random one when unset. A rule repeating one of the default
+    #: egress rules Neutron gives a new group takes that rule over.
+    id: str | None = None
+    description: str = ""
     direction: str = "ingress"
     protocol: str | None = None
     port_range_min: int | None = None
     port_range_max: int | None = None
     remote_ip_prefix: str | None = None
+    #: Group (name in the same project, or ID) the rule admits; may be one
+    #: declared later in the preset, or the rule's own group.
     remote_group: str | None = None
     ethertype: str = "IPv4"
 
@@ -38,8 +44,14 @@ class SubnetConfig(BaseModel):
     dns_nameservers: list[str] = Field(default_factory=list)
     allocation_pools: list[dict[str, str]] = Field(default_factory=list)
     ip_version: int = 4
+    #: ``slaac``, ``dhcpv6-stateful`` or ``dhcpv6-stateless``. On ``slaac`` and
+    #: ``dhcpv6-stateless`` subnets a port's address comes from the prefix and
+    #: its MAC, so a preset port gives ``mac_address`` to reproduce one.
     ipv6_ra_mode: str | None = None
     ipv6_address_mode: str | None = None
+    description: str = ""
+    #: Static routes handed out by DHCP: ``[{destination, nexthop}]``.
+    host_routes: list[dict[str, str]] = Field(default_factory=list)
 
 
 class NetworkConfig(BaseModel):
@@ -52,12 +64,20 @@ class NetworkConfig(BaseModel):
     external: bool = False
     shared: bool = False
     subnets: list[SubnetConfig] = Field(default_factory=list)
+    description: str = ""
+    mtu: int = 1500
+    port_security_enabled: bool = True
+    #: Provider attributes: ``vxlan``, ``vlan``, ``flat``, ``geneve``...
+    provider_network_type: str | None = None
+    provider_physical_network: str | None = None
+    provider_segmentation_id: int | None = None
 
 
 class RouterInterfaceConfig(BaseModel):
-    """Configuration for a router interface."""
+    """A router interface: on a subnet (taking its gateway address), or on a port."""
 
-    subnet: str
+    subnet: str | None = None
+    port: str | None = None
 
 
 class RouterConfig(BaseModel):
@@ -69,6 +89,10 @@ class RouterConfig(BaseModel):
     project: str | None = None
     external_network: str | None = None
     interfaces: list[RouterInterfaceConfig] = Field(default_factory=list)
+    description: str = ""
+    #: Static routes: ``[{destination, nexthop}]``; the next hop must be on a
+    #: subnet the router has an interface on.
+    routes: list[dict[str, str]] = Field(default_factory=list)
 
 
 class FloatingIPConfig(BaseModel):
@@ -108,6 +132,27 @@ class PortConfig(BaseModel):
     fixed_ips: list[FixedIPConfig] = Field(default_factory=list)
     #: Security groups (names in the port's project, or IDs).
     security_groups: list[str] = Field(default_factory=list)
+    port_security_enabled: bool = True
+    #: ``[{ip_address, mac_address?}]``, e.g. a VIP shared by two servers.
+    allowed_address_pairs: list[dict[str, str]] = Field(default_factory=list)
+
+
+class RbacPolicyConfig(BaseModel):
+    """A Neutron RBAC policy sharing a network or security group with projects."""
+
+    #: Fixed ID; a random one when unset.
+    id: str | None = None
+    #: ``network`` or ``security_group``.
+    object_type: str = "network"
+    #: The shared object: a name (in the owner's project for a security group) or an ID.
+    object: str
+    #: ``access_as_shared``, or ``access_as_external`` for a network that
+    #: projects may use for router gateways and floating IPs.
+    action: str = "access_as_shared"
+    #: Project (name or ID) the object is shared with, or ``*`` for all.
+    target_project: str = "*"
+    #: Owner; defaults to the object's project.
+    project: str | None = None
 
 
 class FlavorConfig(BaseModel):
@@ -443,6 +488,7 @@ class NeutronConfig(BaseModel):
     security_groups: list[SecurityGroupConfig] = Field(default_factory=list)
     floating_ips: list[FloatingIPConfig] = Field(default_factory=list)
     ports: list[PortConfig] = Field(default_factory=list)
+    rbac_policies: list[RbacPolicyConfig] = Field(default_factory=list)
 
 
 class NovaConfig(BaseModel):

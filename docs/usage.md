@@ -297,7 +297,7 @@ The emulator initializes with default resources:
 
 ## Seeding sample resources with presets
 
-The emulator ships eight built-in presets that add projects, networks, servers, volumes, and so on at startup. Bundled with the installed package at `emulator/presets/*.yaml`:
+The emulator ships nine built-in presets that add projects, networks, servers, volumes, and so on at startup. Bundled with the installed package at `emulator/presets/*.yaml`:
 
 | Preset | Use case |
 |---|---|
@@ -309,6 +309,7 @@ The emulator ships eight built-in presets that add projects, networks, servers, 
 | `multi-tier` | Strict network segmentation across availability zones |
 | `stress-test` | 100+ servers / 50+ volumes for scale tests |
 | `waldur-site-agent` | Waldur-shaped tenant plus federated identity — see [federation.md](./federation.md) |
+| `advanced-networking` | RBAC-shared networks and groups, a provider VLAN, IPv6-only and dual-stack networks, a router on a port with static routes — see [below](#networking) |
 
 Load one on startup:
 
@@ -437,6 +438,80 @@ What the fields do:
   name.
 - **Security group names** are looked up within the project, so every project
   can have its own `default`.
+
+### Networking
+
+The Neutron sections cover what a cloud with tenants' own networking has. The
+built-in `advanced-networking` preset uses all of it.
+
+```yaml
+neutron:
+  networks:
+    - name: shared-services
+      project: net-team
+      mtu: 9000
+      provider_network_type: vlan        # also provider_physical_network,
+      provider_segmentation_id: 120      # port_security_enabled, description
+      subnets:
+        - {name: shared-v4, cidr: 10.50.0.0/24,
+           host_routes: [{destination: 10.99.0.0/16, nexthop: 10.50.0.254}]}
+    - name: v6-only                      # an IPv6-only network
+      project: app-a
+      subnets:
+        - {name: v6-slaac, cidr: "2001:db8:10::/64", ip_version: 6,
+           ipv6_ra_mode: slaac, ipv6_address_mode: slaac}
+  security_groups:
+    - name: web
+      project: app-a
+      rules:
+        - {id: rule-web-from-lb, protocol: tcp, port_range_min: 8080,
+           port_range_max: 8080, remote_group: lb}     # declared below
+        - {ethertype: IPv6, protocol: tcp, port_range_min: 443,
+           port_range_max: 443, remote_ip_prefix: "::/0"}
+    - name: lb
+      project: app-a
+      rules: [{remote_group: lb}]                     # its own members
+  ports:
+    - name: web-v6
+      network: v6-only
+      project: app-a
+      mac_address: "fa:16:3e:00:60:01"
+      fixed_ips: [{subnet: v6-slaac, ip_address: "2001:db8:10:0:f816:3eff:fe00:6001"}]
+    - name: lb-1
+      network: app-a-net
+      project: app-a
+      allowed_address_pairs: [{ip_address: 192.168.50.100}]
+  rbac_policies:
+    - {object: shared-services, target_project: app-a}          # access_as_shared
+    - {object: public, action: access_as_external, target_project: app-a}
+    - {object_type: security_group, object: monitoring, project: net-team,
+       target_project: "*"}
+  routers:
+    - name: router-a
+      project: app-a
+      external_network: public
+      interfaces: [{subnet: v6-slaac}, {port: router-a-net}]
+      routes: [{destination: 10.99.0.0/16, nexthop: 192.168.50.254}]
+```
+
+- **RBAC policies** share a network (`access_as_shared`, or
+  `access_as_external` for router gateways and floating IPs) or a security
+  group with one project, or with every project (`target_project: "*"`). They
+  are created after networks and groups and before routers, so a router's
+  gateway may be a network external to its project through RBAC alone. A
+  network declared `external: true` is external to every project, as
+  `router:external` is in Neutron.
+- **Security group rules** may name a remote group declared later in the
+  preset, or their own group. A rule that repeats one of the default egress
+  rules Neutron gives a new group is not added twice; with an `id` it takes that
+  rule over, so a mirrored group keeps all its rule IDs.
+- **IPv6.** On `slaac` and `dhcpv6-stateless` subnets an address is the
+  prefix plus the port's MAC, and Neutron refuses a chosen one. To reproduce a
+  port, give its `mac_address`; an `ip_address` it lists must be the one that
+  MAC yields, or the row fails. `dhcpv6-stateful` subnets take addresses as
+  given. An IPv6-only external network is refused, as in Neutron.
+- **Router interfaces** sit on a subnet (taking its gateway address) or on a
+  declared port. `routes` are static routes whose next hop is on one of them.
 
 ### Loading a preset into a running emulator
 

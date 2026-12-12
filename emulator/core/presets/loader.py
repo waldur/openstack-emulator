@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml  # type: ignore[import-untyped]
 
+from emulator.core.database import eui64_address, subnet_addresses_come_from_prefix
 from emulator.core.models import CinderQuota, ContainerFormat, DiskFormat, ImageVisibility
 from emulator.core.presets.schema import (
     CinderConfig,
@@ -802,21 +803,34 @@ class PresetLoader:
             if network:
                 count += 1 + subnet_count
 
-        # 2. Create security groups
+        # 2. Create security groups, then their rules: a rule may admit a group
+        # declared after its own, or its own group.
+        created_groups = []
         for sg_cfg in config.security_groups:
-            sg = self._create_security_group(sg_cfg, result)
+            sg, created = self._create_security_group(sg_cfg, result)
             if sg:
                 count += 1
+                if created:
+                    created_groups.append((sg_cfg, sg))
+        for sg_cfg, sg in created_groups:
+            self._create_security_group_rules(sg_cfg, sg, result)
 
-        # 3. Create routers and attach interfaces
+        # 3. Create ports, unbound; servers bind them in the Nova step, and
+        # router interfaces may sit on them.
+        for port_cfg in config.ports:
+            if self._create_port(port_cfg, result):
+                count += 1
+
+        # 4. RBAC policies, once the networks, groups and projects exist, and
+        # before routers, whose gateway may be external to them only by RBAC.
+        for rbac_cfg in config.rbac_policies:
+            if self._create_rbac_policy(rbac_cfg, result):
+                count += 1
+
+        # 5. Create routers, their interfaces and static routes
         for router_cfg in config.routers:
             router = self._create_router(router_cfg, result)
             if router:
-                count += 1
-
-        # 4. Create ports, unbound; servers bind them in the Nova step.
-        for port_cfg in config.ports:
-            if self._create_port(port_cfg, result):
                 count += 1
 
         # Floating IPs come after the servers (see _apply_preset), which
@@ -855,7 +869,26 @@ class PresetLoader:
                 result.errors.append(f"Port '{cfg.name}': subnet '{ip_cfg.subnet}' not found")
                 return None
             fixed_ip = {"subnet_id": subnet_id}
-            if ip_cfg.ip_address:
+            subnet = self.db.get_subnet(subnet_id)
+            if subnet is not None and subnet_addresses_come_from_prefix(subnet):
+                # SLAAC: the address is the prefix plus the MAC, and Neutron
+                # refuses a chosen one. A preset reproduces it by giving the MAC;
+                # an address it lists must be the one that MAC yields.
+                if ip_cfg.ip_address:
+                    if not cfg.mac_address:
+                        result.errors.append(
+                            f"Port '{cfg.name}': {ip_cfg.ip_address} on {ip_cfg.subnet} comes "
+                            f"from the MAC; give mac_address"
+                        )
+                        return None
+                    derived = eui64_address(subnet.cidr, cfg.mac_address)
+                    if ipaddress.ip_address(derived) != ipaddress.ip_address(ip_cfg.ip_address):
+                        result.errors.append(
+                            f"Port '{cfg.name}': MAC {cfg.mac_address} gives {derived} on "
+                            f"{ip_cfg.subnet}, not {ip_cfg.ip_address}"
+                        )
+                        return None
+            elif ip_cfg.ip_address:
                 fixed_ip["ip_address"] = ip_cfg.ip_address
             fixed_ips.append(fixed_ip)
 
@@ -877,6 +910,8 @@ class PresetLoader:
                 fixed_ips=fixed_ips or None,
                 security_groups=security_groups or None,
                 validate_fixed_ips=bool(fixed_ips),
+                port_security_enabled=cfg.port_security_enabled,
+                allowed_address_pairs=cfg.allowed_address_pairs or None,
                 port_id=cfg.id,
             )
             if port is None:
@@ -905,8 +940,14 @@ class PresetLoader:
             network = self.db.create_network(
                 name=cfg.name,
                 project_id=project_id,
+                description=cfg.description,
                 shared=cfg.shared,
                 external=cfg.external,
+                mtu=cfg.mtu,
+                port_security_enabled=cfg.port_security_enabled,
+                provider_network_type=cfg.provider_network_type,
+                provider_physical_network=cfg.provider_physical_network,
+                provider_segmentation_id=cfg.provider_segmentation_id,
                 network_id=cfg.id,
             )
             self._resource_map["networks"][cfg.name] = network.id
@@ -956,8 +997,12 @@ class PresetLoader:
                 enable_dhcp=cfg.enable_dhcp,
                 ipv6_ra_mode=cfg.ipv6_ra_mode,
                 ipv6_address_mode=cfg.ipv6_address_mode,
+                description=cfg.description,
+                host_routes=cfg.host_routes or None,
                 subnet_id=cfg.id,
             )
+            if subnet is None:
+                result.errors.append(f"Failed to create subnet '{cfg.name}': refused")
             if subnet:
                 self._resource_map["subnets"][cfg.name] = subnet.id
                 logger.info(f"Created subnet: {cfg.name} ({subnet.id})")
@@ -966,8 +1011,10 @@ class PresetLoader:
             result.errors.append(f"Failed to create subnet '{cfg.name}': {e}")
             return None
 
-    def _create_security_group(self, cfg: SecurityGroupConfig, result: PresetResult) -> Any | None:
-        """Create a security group with rules."""
+    def _create_security_group(
+        self, cfg: SecurityGroupConfig, result: PresetResult
+    ) -> tuple[Any | None, bool]:
+        """Create a security group, without its rules. Returns (group, created)."""
         project_id = self._resolve_project_id(cfg.project)
 
         # Check if exists
@@ -975,10 +1022,10 @@ class PresetLoader:
         if existing_id and self._id_conflict(
             "Security group", cfg.name, existing_id, cfg.id, result
         ):
-            return None
+            return None, False
         if existing_id:
             logger.debug(f"Security group '{cfg.name}' already exists, skipping")
-            return self.db.get_security_group(existing_id)
+            return self.db.get_security_group(existing_id), False
 
         try:
             sg = self.db.create_security_group(
@@ -989,28 +1036,146 @@ class PresetLoader:
             )
             self._resource_map["security_groups"][self._sg_key(project_id, cfg.name)] = sg.id
             logger.info(f"Created security group: {cfg.name} ({sg.id})")
+            return sg, True
+        except Exception as e:
+            result.errors.append(f"Failed to create security group '{cfg.name}': {e}")
+            return None, False
 
-            # Create rules
-            for rule_cfg in cfg.rules:
-                self.db.create_security_group_rule(
+    @staticmethod
+    def _rule_signature(rule: Any) -> tuple:
+        return (
+            rule.direction,
+            rule.ethertype,
+            rule.protocol or None,
+            rule.port_range_min,
+            rule.port_range_max,
+            rule.remote_ip_prefix or None,
+            rule.remote_group_id or None,
+        )
+
+    def _create_security_group_rules(
+        self, cfg: SecurityGroupConfig, sg: Any, result: PresetResult
+    ) -> None:
+        """Create a new group's rules.
+
+        Neutron gives a new group default egress rules. A declared rule that
+        repeats one is not added twice; with an ``id`` it takes that rule over,
+        so a mirrored group keeps its rule IDs too.
+        """
+        for rule_cfg in cfg.rules:
+            label = f"Security group '{cfg.name}' rule {rule_cfg.id or rule_cfg.direction}"
+            remote_group_id = None
+            if rule_cfg.remote_group:
+                remote_group_id = self._resolve_security_group_id(
+                    rule_cfg.remote_group, sg.project_id
+                )
+                if not remote_group_id:
+                    result.errors.append(
+                        f"{label}: remote group '{rule_cfg.remote_group}' not found"
+                    )
+                    continue
+            wanted = (
+                rule_cfg.direction,
+                rule_cfg.ethertype,
+                rule_cfg.protocol or None,
+                rule_cfg.port_range_min,
+                rule_cfg.port_range_max,
+                rule_cfg.remote_ip_prefix or None,
+                remote_group_id,
+            )
+            same = [
+                r
+                for r in self.db.list_security_group_rules(security_group_id=sg.id)
+                if self._rule_signature(r) == wanted
+            ]
+            if same and (rule_cfg.id is None or same[0].id == rule_cfg.id):
+                continue
+            try:
+                for old in same:
+                    self.db.delete_security_group_rule(old.id)
+                rule = self.db.create_security_group_rule(
                     security_group_id=sg.id,
-                    project_id=project_id,
+                    project_id=sg.project_id,
                     direction=rule_cfg.direction,
                     protocol=rule_cfg.protocol,
                     port_range_min=rule_cfg.port_range_min,
                     port_range_max=rule_cfg.port_range_max,
                     remote_ip_prefix=rule_cfg.remote_ip_prefix,
-                    remote_group_id=(
-                        self._resolve_security_group_id(rule_cfg.remote_group, project_id)
-                        if rule_cfg.remote_group
-                        else None
-                    ),
+                    remote_group_id=remote_group_id,
                     ethertype=rule_cfg.ethertype,
+                    description=rule_cfg.description,
+                    security_group_rule_id=rule_cfg.id,
                 )
+                if rule is None:
+                    result.errors.append(f"{label}: refused")
+            except Exception as e:
+                result.errors.append(f"{label}: {e}")
 
-            return sg
+    def _create_rbac_policy(self, cfg: Any, result: PresetResult) -> Any | None:
+        """Share a network or a security group with one project or all of them."""
+        label = f"RBAC policy {cfg.id or cfg.object}"
+        if cfg.id and self.db.get_rbac_policy(cfg.id) is not None:
+            return self.db.get_rbac_policy(cfg.id)
+
+        owner_id = self._resolve_project_id(cfg.project) if cfg.project else None
+        obj: Any = None
+        if cfg.object_type == "network":
+            object_id = self._resolve_network_id(cfg.object)
+            obj = self.db.get_network(object_id) if object_id else None
+        elif cfg.object_type == "security_group":
+            obj = self.db.get_security_group(cfg.object)
+            if obj is None and owner_id:
+                sg_id = self._resolve_security_group_id(cfg.object, owner_id)
+                obj = self.db.get_security_group(sg_id) if sg_id else None
+        else:
+            result.errors.append(
+                f"{label}: object_type must be network or security_group, not {cfg.object_type}"
+            )
+            return None
+        if obj is None:
+            result.errors.append(f"{label}: {cfg.object_type} '{cfg.object}' not found")
+            return None
+        if cfg.action not in ("access_as_shared", "access_as_external"):
+            result.errors.append(f"{label}: unknown action '{cfg.action}'")
+            return None
+        if cfg.action == "access_as_external" and cfg.object_type != "network":
+            result.errors.append(f"{label}: access_as_external applies to networks only")
+            return None
+
+        target = cfg.target_project
+        if target != "*":
+            by_name = self._resource_map["projects"].get(target)
+            project = self.db.get_project(target) or (
+                self.db.get_project(by_name) if by_name else self.db.get_project_by_name(target)
+            )
+            if project is None:
+                result.errors.append(f"{label}: target project '{target}' not found")
+                return None
+            target = project.id
+
+        # Neutron keys a policy on (object, target, action); reloading finds it.
+        for existing in self.db.list_rbac_policies(object_type=cfg.object_type):
+            if (
+                existing.object_id == obj.id
+                and existing.target_project == target
+                and existing.action == cfg.action
+            ):
+                if self._id_conflict(label, cfg.object, existing.id, cfg.id, result):
+                    return None
+                return existing
+        try:
+            policy = self.db.create_rbac_policy(
+                object_type=cfg.object_type,
+                object_id=obj.id,
+                target_project=target,
+                project_id=owner_id or obj.project_id,
+                action=cfg.action,
+                rbac_policy_id=cfg.id,
+            )
+            logger.info(f"Created RBAC policy: {cfg.action} {cfg.object} -> {target}")
+            return policy
         except Exception as e:
-            result.errors.append(f"Failed to create security group '{cfg.name}': {e}")
+            result.errors.append(f"Failed to create {label}: {e}")
             return None
 
     def _create_router(self, cfg: RouterConfig, result: PresetResult) -> Any | None:
@@ -1028,12 +1193,17 @@ class PresetLoader:
             external_gateway_info = None
             if cfg.external_network:
                 ext_network_id = self._resolve_network_id(cfg.external_network)
-                if ext_network_id:
-                    external_gateway_info = {"network_id": ext_network_id}
+                if not ext_network_id:
+                    result.errors.append(
+                        f"Router '{cfg.name}': external network '{cfg.external_network}' not found"
+                    )
+                    return None
+                external_gateway_info = {"network_id": ext_network_id}
 
             router = self.db.create_router(
                 name=cfg.name,
                 project_id=project_id,
+                description=cfg.description,
                 external_gateway_info=external_gateway_info,
                 router_id=cfg.id,
             )
@@ -1042,16 +1212,27 @@ class PresetLoader:
 
             # Attach interfaces
             for interface_cfg in cfg.interfaces:
-                subnet_id = self._resolve_subnet_id(interface_cfg.subnet)
-                if subnet_id:
-                    self.db.add_router_interface(
-                        router_id=router.id,
-                        project_id=project_id,
-                        subnet_id=subnet_id,
-                    )
-                    logger.debug(
-                        f"Added interface to router '{cfg.name}': subnet={interface_cfg.subnet}"
-                    )
+                ref = interface_cfg.port or interface_cfg.subnet or ""
+                subnet_id = (
+                    self._resolve_subnet_id(interface_cfg.subnet) if interface_cfg.subnet else None
+                )
+                port_id = self._resolve_port_id(interface_cfg.port) if interface_cfg.port else None
+                if not subnet_id and not port_id:
+                    result.errors.append(f"Router '{cfg.name}': interface '{ref}' not found")
+                    continue
+                attached = self.db.add_router_interface(
+                    router_id=router.id,
+                    project_id=project_id,
+                    subnet_id=None if port_id else subnet_id,
+                    port_id=port_id,
+                )
+                if attached is None:
+                    result.errors.append(f"Router '{cfg.name}': interface '{ref}' refused")
+                    continue
+                logger.debug(f"Added interface to router '{cfg.name}': {ref}")
+
+            if cfg.routes:
+                self.db.update_router(router.id, routes=cfg.routes)
 
             return router
         except Exception as e:
