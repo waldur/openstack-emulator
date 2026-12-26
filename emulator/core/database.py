@@ -44,6 +44,7 @@ from emulator.core.models import (
     DnsRecordSet,
     DnsStatus,
     DnsZone,
+    DnsZoneShare,
     Domain,
     Endpoint,
     ExternalGatewayInfo,
@@ -463,6 +464,7 @@ class Database:
         # Storage dictionaries - Designate
         self._dns_zones: dict[str, DnsZone] = {}
         self._dns_recordsets: dict[str, DnsRecordSet] = {}
+        self._dns_zone_shares: dict[str, DnsZoneShare] = {}
 
         # Storage dictionaries - Nova Extensions
         self._server_volume_attachments: dict[
@@ -9038,6 +9040,26 @@ class Database:
     def _dns_visible(self, owner: str, project_id: str | None, all_projects: bool) -> bool:
         return all_projects or project_id is None or owner == project_id
 
+    def _dns_zone_shared_with(self, zone_id: str, project_id: str | None) -> bool:
+        return project_id is not None and any(
+            share.zone_id == zone_id and share.target_project_id == project_id
+            for share in self._dns_zone_shares.values()
+        )
+
+    def _dns_zone_visible(self, zone: DnsZone, project_id: str | None, all_projects: bool) -> bool:
+        """A zone is visible to its owner and to every project it is shared with."""
+        return self._dns_visible(
+            zone.project_id, project_id, all_projects
+        ) or self._dns_zone_shared_with(zone.id, project_id)
+
+    def _dns_zone_owned_by(self, zone: DnsZone, project_id: str | None, all_projects: bool) -> bool:
+        return self._dns_visible(zone.project_id, project_id, all_projects)
+
+    def dns_zone_is_shared(self, zone_id: str) -> bool:
+        """Whether the zone has a share, which its ``shared`` attribute shows."""
+        with self._lock:
+            return any(share.zone_id == zone_id for share in self._dns_zone_shares.values())
+
     def create_dns_zone(
         self,
         name: str,
@@ -9075,6 +9097,11 @@ class Database:
                 if other.name == fqdn:
                     raise DesignateError(409, "duplicate_zone", "Duplicate Zone")
                 if other.project_id == project_id:
+                    continue
+                # A project a zone is shared with may create subzones in it.
+                if fqdn.endswith("." + other.name) and self._dns_zone_shared_with(
+                    other.id, project_id
+                ):
                     continue
                 if fqdn.endswith("." + other.name):
                     raise DesignateError(
@@ -9120,12 +9147,23 @@ class Database:
     def get_dns_zone(
         self, zone_id: str, project_id: str | None = None, all_projects: bool = False
     ) -> DnsZone | None:
-        """Get a zone by ID, or None when missing or owned by another project."""
+        """Get a zone by ID, or None when it is missing or neither owned by nor
+        shared with the project."""
         with self._lock:
             zone = self._dns_zones.get(zone_id)
-            if zone is None or not self._dns_visible(zone.project_id, project_id, all_projects):
+            if zone is None or not self._dns_zone_visible(zone, project_id, all_projects):
                 return None
             return zone
+
+    def _get_owned_dns_zone(
+        self, zone_id: str, project_id: str | None, all_projects: bool
+    ) -> DnsZone | None:
+        """The zone for a change only its owner may make. None when it is not
+        visible; a 403 when it is only shared with the project."""
+        zone = self.get_dns_zone(zone_id, project_id, all_projects)
+        if zone is not None and not self._dns_zone_owned_by(zone, project_id, all_projects):
+            raise DesignateError(403, "forbidden", "You are not authorized to perform this action")
+        return zone
 
     def find_dns_zone_by_name(self, name: str) -> DnsZone | None:
         """The zone with exactly this name, in any project."""
@@ -9147,7 +9185,7 @@ class Database:
             zones = [
                 z
                 for z in self._dns_zones.values()
-                if self._dns_visible(z.project_id, project_id, all_projects)
+                if self._dns_zone_visible(z, project_id, all_projects)
             ]
             if name:
                 zones = [z for z in zones if z.name == name.lower()]
@@ -9168,9 +9206,10 @@ class Database:
         ttl: int | None = None,
         description: str | None = None,
     ) -> DnsZone | None:
-        """Update a zone's email, TTL or description. The name is immutable."""
+        """Update a zone's email, TTL or description. The name is immutable.
+        Only the owner may: a project the zone is shared with gets a 403."""
         with self._lock:
-            zone = self.get_dns_zone(zone_id, project_id, all_projects)
+            zone = self._get_owned_dns_zone(zone_id, project_id, all_projects)
             if zone is None:
                 return None
             if ttl is not None and ttl < 1:
@@ -9187,22 +9226,37 @@ class Database:
             return zone
 
     def delete_dns_zone(
-        self, zone_id: str, project_id: str | None = None, all_projects: bool = False
+        self,
+        zone_id: str,
+        project_id: str | None = None,
+        all_projects: bool = False,
+        delete_shares: bool = False,
     ) -> DnsZone | None:
         """Delete a zone and its recordsets. Returns the zone as Designate does,
         marked ``PENDING``/``DELETE``, or None when it is not visible.
 
         Raises:
-            DesignateError: 400 while the zone still has a subzone.
+            DesignateError: 400 while the zone still has a subzone, or has a
+                share and ``delete_shares`` (``X-Designate-Delete-Shares``) is
+                not set; 403 for a project the zone is only shared with.
         """
         with self._lock:
-            zone = self.get_dns_zone(zone_id, project_id, all_projects)
+            zone = self._get_owned_dns_zone(zone_id, project_id, all_projects)
             if zone is None:
                 return None
             if any(z.name.endswith("." + zone.name) for z in self._dns_zones.values()):
                 raise DesignateError(
                     400, "zone_has_sub_zone", "Please delete any subzones before deleting this zone"
                 )
+            shares = [sh.id for sh in self._dns_zone_shares.values() if sh.zone_id == zone.id]
+            if shares and not delete_shares:
+                raise DesignateError(
+                    400,
+                    "zone_shared",
+                    "Zone is shared; set x-designate-delete-shares to delete it with its shares",
+                )
+            for share_id in shares:
+                del self._dns_zone_shares[share_id]
             for rs_id in [rs.id for rs in self._dns_recordsets.values() if rs.zone_id == zone.id]:
                 del self._dns_recordsets[rs_id]
             # Unpublish floating IPs whose record went with the zone.
@@ -9310,7 +9364,9 @@ class Database:
                 records=records,
                 ttl=ttl,
                 description=description,
-                project_id=zone.project_id,
+                # A project the zone is shared with owns what it creates there;
+                # an admin acting on all projects writes as the zone's owner.
+                project_id=zone.project_id if all_projects or project_id is None else project_id,
                 created_at=datetime.now(timezone.utc),
             )
             self._dns_recordsets[rs.id] = rs
@@ -9391,6 +9447,7 @@ class Database:
                 return None
             if rs.managed:
                 raise DesignateError(400, "bad_request", "Managed records may not be updated")
+            self._dns_check_recordset_owner(rs, project_id, all_projects)
             if records is not None:
                 rs.records = self._dns_validate_records(rs.type, records)
             if clear_ttl:
@@ -9428,6 +9485,7 @@ class Database:
                 return None
             if rs.managed:
                 raise DesignateError(400, "bad_request", "Managed records may not be deleted")
+            self._dns_check_recordset_owner(rs, project_id, all_projects)
             del self._dns_recordsets[rs.id]
             for fip in self._floating_ips.values():
                 if fip.dns_recordset_id == rs.id:
@@ -9438,6 +9496,119 @@ class Database:
             if self.auto_save:
                 self.save()
             return rs
+
+    def _dns_check_recordset_owner(
+        self, rs: DnsRecordSet, project_id: str | None, all_projects: bool
+    ) -> None:
+        """In a shared zone the owner may change every recordset, and the
+        project it is shared with only its own."""
+        zone = self._dns_zones[rs.zone_id]
+        if self._dns_zone_owned_by(zone, project_id, all_projects) or rs.project_id == project_id:
+            return
+        raise DesignateError(403, "forbidden", "You are not authorized to perform this action")
+
+    def create_dns_zone_share(
+        self,
+        zone_id: str,
+        target_project_id: str,
+        project_id: str | None = None,
+        all_projects: bool = False,
+    ) -> DnsZoneShare | None:
+        """Share a zone with another project. None when the zone is not visible.
+
+        Raises:
+            DesignateError: 403 for a project the zone is only shared with, 400
+                for sharing with the zone's own project, 409 for a share that
+                exists.
+        """
+        with self._lock:
+            zone = self._get_owned_dns_zone(zone_id, project_id, all_projects)
+            if zone is None:
+                return None
+            if not target_project_id:
+                raise DesignateError(
+                    400, "invalid_object", "'target_project_id' is a required property"
+                )
+            if target_project_id == zone.project_id:
+                raise DesignateError(
+                    400, "bad_request", "Cannot share the zone with the zone owner."
+                )
+            if self._dns_zone_shared_with(zone.id, target_project_id):
+                raise DesignateError(409, "duplicate_zone_share", "Duplicate Zone Share")
+            share = DnsZoneShare(
+                zone_id=zone.id,
+                project_id=zone.project_id,
+                target_project_id=target_project_id,
+                created_at=datetime.now(timezone.utc),
+            )
+            self._dns_zone_shares[share.id] = share
+            if self.auto_save:
+                self.save()
+            return share
+
+    def list_dns_zone_shares(
+        self,
+        zone_id: str,
+        project_id: str | None = None,
+        all_projects: bool = False,
+        target_project_id: str | None = None,
+    ) -> list[DnsZoneShare] | None:
+        """The shares of a zone: all of them for its owner, the project's own
+        for a project the zone is shared with. None when it is not visible."""
+        with self._lock:
+            zone = self.get_dns_zone(zone_id, project_id, all_projects)
+            if zone is None:
+                return None
+            shares = [sh for sh in self._dns_zone_shares.values() if sh.zone_id == zone.id]
+            if not self._dns_zone_owned_by(zone, project_id, all_projects):
+                shares = [sh for sh in shares if sh.target_project_id == project_id]
+            if target_project_id:
+                shares = [sh for sh in shares if sh.target_project_id == target_project_id]
+            return sorted(shares, key=lambda sh: sh.created_at)
+
+    def get_dns_zone_share(
+        self,
+        zone_id: str,
+        share_id: str,
+        project_id: str | None = None,
+        all_projects: bool = False,
+    ) -> DnsZoneShare | None:
+        """A share of a visible zone."""
+        with self._lock:
+            shares = self.list_dns_zone_shares(zone_id, project_id, all_projects)
+            return next((sh for sh in shares or [] if sh.id == share_id), None)
+
+    def delete_dns_zone_share(
+        self,
+        zone_id: str,
+        share_id: str,
+        project_id: str | None = None,
+        all_projects: bool = False,
+    ) -> bool:
+        """Stop sharing a zone. False when the share is not visible.
+
+        Raises:
+            DesignateError: 403 for a project the zone is only shared with; 400
+                while the target project still has recordsets in the zone.
+        """
+        with self._lock:
+            zone = self._get_owned_dns_zone(zone_id, project_id, all_projects)
+            share = self._dns_zone_shares.get(share_id)
+            if zone is None or share is None or share.zone_id != zone.id:
+                return False
+            if any(
+                rs.zone_id == zone.id and rs.project_id == share.target_project_id
+                for rs in self._dns_recordsets.values()
+            ):
+                raise DesignateError(
+                    400,
+                    "zone_share_has_recordsets",
+                    "The target project still has recordsets in the zone",
+                )
+            del self._dns_zone_shares[share.id]
+            if self.auto_save:
+                self.save()
+            return True
 
     def _publish_floating_ip_dns(self, fip: FloatingIP) -> None:
         """Publish ``dns_name.dns_domain`` as an A record, as Neutron's
@@ -9493,6 +9664,7 @@ class Database:
         with self._lock:
             self._dns_zones.clear()
             self._dns_recordsets.clear()
+            self._dns_zone_shares.clear()
             for fip in self._floating_ips.values():
                 fip.dns_recordset_id = None
 

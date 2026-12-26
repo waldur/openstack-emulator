@@ -3591,8 +3591,9 @@ class DnsZone:
     created_at: datetime = field(default_factory=datetime.utcnow)
     updated_at: datetime | None = None
 
-    def to_dict(self) -> dict[str, Any]:
-        """Convert to API response format."""
+    def to_dict(self, shared: bool = False) -> dict[str, Any]:
+        """Convert to API response format. ``shared`` says whether the zone has
+        a share, which the zone itself does not record."""
         return {
             "id": self.id,
             "name": self.name,
@@ -3608,7 +3609,7 @@ class DnsZone:
             "action": self.action.value,
             "version": self.version,
             "attributes": self.attributes,
-            "shared": False,
+            "shared": shared,
             "transferred_at": None,
             "created_at": format_datetime_utc(self.created_at),
             "updated_at": format_datetime_utc(self.updated_at) if self.updated_at else None,
@@ -3656,4 +3657,29 @@ class DnsRecordSet:
             "created_at": format_datetime_utc(self.created_at),
             "updated_at": format_datetime_utc(self.updated_at) if self.updated_at else None,
             "links": {"self": f"/v2/zones/{self.zone_id}/recordsets/{self.id}"},
+        }
+
+
+@dataclass
+class DnsZoneShare:
+    """A Designate zone share: the target project may see the zone and manage
+    recordsets of its own in it."""
+
+    id: str = field(default_factory=lambda: str(uuid4()))
+    zone_id: str = ""
+    project_id: str = ""  # the zone's owner
+    target_project_id: str = ""
+    created_at: datetime = field(default_factory=datetime.utcnow)
+    updated_at: datetime | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to API response format."""
+        return {
+            "id": self.id,
+            "zone_id": self.zone_id,
+            "project_id": self.project_id,
+            "target_project_id": self.target_project_id,
+            "created_at": format_datetime_utc(self.created_at),
+            "updated_at": format_datetime_utc(self.updated_at) if self.updated_at else None,
+            "links": {"self": f"/v2/zones/{self.zone_id}/shares/{self.id}"},
         }

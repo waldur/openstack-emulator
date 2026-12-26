@@ -968,6 +968,21 @@ curl -s -X POST "http://localhost:9001/v2/zones/$ZONE_ID/recordsets" \
 curl -s "http://localhost:9001/v2/zones/$ZONE_ID/recordsets" -H "X-Auth-Token: $TOKEN" | jq '.recordsets[] | {name, type, records}'
 ```
 
+A zone can be shared with another project (Designate's shared zones). The
+target project then sees the zone, may create recordsets of its own in it and
+subzones under it, and may change only its own recordsets; the owner keeps
+every right. A shared zone is deleted only with `X-Designate-Delete-Shares:
+true`, and a share cannot be removed while the target still has recordsets in
+the zone.
+
+```bash
+curl -s -X POST "http://localhost:9001/v2/zones/$ZONE_ID/shares" \
+  -H "X-Auth-Token: $TOKEN" -H "Content-Type: application/json" \
+  -d "{\"target_project_id\": \"$OTHER_PROJECT_ID\"}"
+
+curl -s "http://localhost:9001/v2/zones/$ZONE_ID/shares" -H "X-Auth-Token: $TOKEN" | jq '.shared_zones'
+```
+
 Neutron's `dns-integration` extension publishes a floating IP when it is
 created with both `dns_name` and `dns_domain`: an A record
 `<dns_name>.<dns_domain>` appears in the zone of that name, and goes when the

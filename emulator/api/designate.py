@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict
 
 from emulator.core.database import db
 from emulator.core.exceptions import DesignateAPIError, DesignateError
+from emulator.core.models import DnsZone
 from emulator.core.simple_auth import validate_token_simple
 
 router = APIRouter(tags=["designate"])
@@ -56,12 +57,20 @@ def _scope(
     return _Scope(project_id, wants_all)
 
 
+def _zone_dict(zone: DnsZone) -> dict[str, Any]:
+    return zone.to_dict(shared=db.dns_zone_is_shared(zone.id))
+
+
 def _error(exc: DesignateError) -> DesignateAPIError:
     return DesignateAPIError(exc.status_code, exc.designate_type, exc.message)
 
 
 def _not_found(what: str) -> DesignateAPIError:
-    kind = "zone_not_found" if what == "Zone" else "recordset_not_found"
+    kind = {
+        "Zone": "zone_not_found",
+        "RecordSet": "recordset_not_found",
+        "SharedZone": "shared_zone_not_found",
+    }[what]
     return DesignateAPIError(404, kind, f"Could not find {what}")
 
 
@@ -191,7 +200,7 @@ async def list_zones(
         zone_type=type,
         email=email,
     )
-    return _page(request, [z.to_dict() for z in zones], "zones")
+    return _page(request, [_zone_dict(z) for z in zones], "zones")
 
 
 @router.post("/v2/zones", response_model=None)
@@ -216,7 +225,7 @@ async def create_zone(
         )
     except DesignateError as exc:
         raise _error(exc) from exc
-    return JSONResponse(status_code=202, content=zone.to_dict())
+    return JSONResponse(status_code=202, content=_zone_dict(zone))
 
 
 @router.get("/v2/zones/{zone_id}")
@@ -231,7 +240,7 @@ async def get_zone(
     zone = db.get_dns_zone(zone_id, project_id=scope.project_id, all_projects=scope.all_projects)
     if zone is None:
         raise _not_found("Zone")
-    return zone.to_dict()
+    return _zone_dict(zone)
 
 
 @router.patch("/v2/zones/{zone_id}", response_model=None)
@@ -257,7 +266,7 @@ async def update_zone(
         raise _error(exc) from exc
     if zone is None:
         raise _not_found("Zone")
-    return JSONResponse(status_code=202, content=zone.to_dict())
+    return JSONResponse(status_code=202, content=_zone_dict(zone))
 
 
 @router.delete("/v2/zones/{zone_id}", response_model=None)
@@ -266,18 +275,26 @@ async def delete_zone(
     x_auth_token: str | None = Header(None, alias="X-Auth-Token"),
     x_auth_all_projects: str | None = Header(None, alias="X-Auth-All-Projects"),
     x_auth_sudo_project_id: str | None = Header(None, alias="X-Auth-Sudo-Project-Id"),
+    x_designate_delete_shares: str | None = Header(None, alias="X-Designate-Delete-Shares"),
 ) -> JSONResponse:
-    """Delete a zone and its recordsets. Designate answers 202 with the zone."""
+    """Delete a zone and its recordsets. Designate answers 202 with the zone.
+
+    A shared zone is deleted only with ``X-Designate-Delete-Shares: true``,
+    which deletes its shares along with it.
+    """
     scope = _scope(x_auth_token, x_auth_all_projects, x_auth_sudo_project_id)
     try:
         zone = db.delete_dns_zone(
-            zone_id, project_id=scope.project_id, all_projects=scope.all_projects
+            zone_id,
+            project_id=scope.project_id,
+            all_projects=scope.all_projects,
+            delete_shares=_truthy(x_designate_delete_shares),
         )
     except DesignateError as exc:
         raise _error(exc) from exc
     if zone is None:
         raise _not_found("Zone")
-    return JSONResponse(status_code=202, content=zone.to_dict())
+    return JSONResponse(status_code=202, content=_zone_dict(zone))
 
 
 # Recordsets
@@ -440,3 +457,98 @@ async def delete_recordset(
     if rs is None:
         raise _not_found("RecordSet")
     return JSONResponse(status_code=202, content=rs.to_dict())
+
+
+# Zone shares
+
+
+class ZoneShareCreateRequest(BaseModel):
+    """Body of ``POST /v2/zones/{zone_id}/shares``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target_project_id: str
+
+
+@router.get("/v2/zones/{zone_id}/shares")
+async def list_zone_shares(
+    zone_id: str,
+    request: Request,
+    target_project_id: str | None = Query(default=None),
+    x_auth_token: str | None = Header(None, alias="X-Auth-Token"),
+    x_auth_all_projects: str | None = Header(None, alias="X-Auth-All-Projects"),
+    x_auth_sudo_project_id: str | None = Header(None, alias="X-Auth-Sudo-Project-Id"),
+) -> dict[str, Any]:
+    """List the shares of a zone."""
+    scope = _scope(x_auth_token, x_auth_all_projects, x_auth_sudo_project_id)
+    shares = db.list_dns_zone_shares(
+        zone_id,
+        project_id=scope.project_id,
+        all_projects=scope.all_projects,
+        target_project_id=target_project_id,
+    )
+    if shares is None:
+        raise _not_found("Zone")
+    return _page(request, [share.to_dict() for share in shares], "shared_zones")
+
+
+@router.post("/v2/zones/{zone_id}/shares", response_model=None)
+async def create_zone_share(
+    zone_id: str,
+    body: ZoneShareCreateRequest,
+    x_auth_token: str | None = Header(None, alias="X-Auth-Token"),
+    x_auth_all_projects: str | None = Header(None, alias="X-Auth-All-Projects"),
+    x_auth_sudo_project_id: str | None = Header(None, alias="X-Auth-Sudo-Project-Id"),
+) -> JSONResponse:
+    """Share a zone with another project. Designate answers 201."""
+    scope = _scope(x_auth_token, x_auth_all_projects, x_auth_sudo_project_id)
+    try:
+        share = db.create_dns_zone_share(
+            zone_id,
+            body.target_project_id,
+            project_id=scope.project_id,
+            all_projects=scope.all_projects,
+        )
+    except DesignateError as exc:
+        raise _error(exc) from exc
+    if share is None:
+        raise _not_found("Zone")
+    return JSONResponse(status_code=201, content=share.to_dict())
+
+
+@router.get("/v2/zones/{zone_id}/shares/{share_id}")
+async def get_zone_share(
+    zone_id: str,
+    share_id: str,
+    x_auth_token: str | None = Header(None, alias="X-Auth-Token"),
+    x_auth_all_projects: str | None = Header(None, alias="X-Auth-All-Projects"),
+    x_auth_sudo_project_id: str | None = Header(None, alias="X-Auth-Sudo-Project-Id"),
+) -> dict[str, Any]:
+    """Show a zone share."""
+    scope = _scope(x_auth_token, x_auth_all_projects, x_auth_sudo_project_id)
+    share = db.get_dns_zone_share(
+        zone_id, share_id, project_id=scope.project_id, all_projects=scope.all_projects
+    )
+    if share is None:
+        raise _not_found("SharedZone")
+    return share.to_dict()
+
+
+@router.delete("/v2/zones/{zone_id}/shares/{share_id}", status_code=204, response_model=None)
+async def delete_zone_share(
+    zone_id: str,
+    share_id: str,
+    x_auth_token: str | None = Header(None, alias="X-Auth-Token"),
+    x_auth_all_projects: str | None = Header(None, alias="X-Auth-All-Projects"),
+    x_auth_sudo_project_id: str | None = Header(None, alias="X-Auth-Sudo-Project-Id"),
+) -> None:
+    """Stop sharing a zone."""
+    scope = _scope(x_auth_token, x_auth_all_projects, x_auth_sudo_project_id)
+    try:
+        deleted = db.delete_dns_zone_share(
+            zone_id, share_id, project_id=scope.project_id, all_projects=scope.all_projects
+        )
+    except DesignateError as exc:
+        raise _error(exc) from exc
+    if not deleted:
+        raise _not_found("SharedZone")

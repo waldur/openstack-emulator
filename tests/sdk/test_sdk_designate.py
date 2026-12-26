@@ -93,3 +93,29 @@ class TestFloatingIpDnsIntegration:
 
         conn.network.delete_ip(fip)
         assert [r for r in conn.dns.recordsets(zone) if r.type == "A"] == []
+
+
+class TestDesignateZoneShares:
+    def test_share_lifecycle(self, openstack_connection: Connection) -> None:
+        conn = openstack_connection
+        zone = _zone(conn)
+        share = conn.dns.create_zone_share(zone, target_project_id="other-project")
+        assert share.target_project_id == "other-project"
+        assert [s.id for s in conn.dns.zone_shares(zone)] == [share.id]
+        assert conn.dns.get_zone(zone.id).is_shared is True
+        assert conn.dns.get_zone_share(zone, share.id).id == share.id
+
+        conn.dns.delete_zone_share(zone, share)
+        assert list(conn.dns.zone_shares(zone)) == []
+
+    def test_shared_zone_is_deleted_with_delete_shares(
+        self, openstack_connection: Connection
+    ) -> None:
+        conn = openstack_connection
+        zone = _zone(conn)
+        conn.dns.create_zone_share(zone, target_project_id="other-project")
+        with pytest.raises(exceptions.BadRequestException):
+            conn.dns.delete_zone(zone)
+        conn.dns.delete_zone(zone, delete_shares=True)
+        with pytest.raises(exceptions.NotFoundException):
+            conn.dns.get_zone(zone.id)

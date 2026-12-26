@@ -31,6 +31,7 @@ from emulator.core.models import (
     Credential,
     DnsRecordSet,
     DnsZone,
+    DnsZoneShare,
     Domain,
     Endpoint,
     FederationMapping,
@@ -331,6 +332,7 @@ PERSISTED: tuple[Collection, ...] = (
     # Designate
     _c("_dns_zones", DnsZone),
     _c("_dns_recordsets", DnsRecordSet),
+    _c("_dns_zone_shares", DnsZoneShare),
     # Placement
     _c("_resource_providers", ResourceProvider),
     # Singletons

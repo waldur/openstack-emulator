@@ -837,6 +837,7 @@ class CinderQuota:
 |-------|------------|-------|
 | `DnsZone` | `name` (FQDN with trailing dot), `email`, `ttl`, `serial`, `type` (`PRIMARY`/`SECONDARY`), `project_id` | Name unique across projects; serial bumps on every change in the zone |
 | `DnsRecordSet` | `zone_id`, `name`, `type`, `records`, `ttl`, `managed` | `managed` marks the SOA and apex NS Designate creates; they cannot be changed or deleted |
+| `DnsZoneShare` | `zone_id`, `project_id` (owner), `target_project_id` | The target sees the zone and owns the recordsets it creates there |
 
 `FloatingIP.dns_recordset_id` links a floating IP to the A record Neutron's
 `dns-integration` published for it. It is internal and not in API responses.

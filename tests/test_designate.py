@@ -463,3 +463,126 @@ class TestFloatingIpDns:
         ).json()["recordsets"][0]
         client.delete(f"/v2/zones/{zone['id']}/recordsets/{rs['id']}", headers=_headers(token))
         assert db.get_floating_ip(fip["id"]).dns_recordset_id is None
+
+
+class TestZoneShares:
+    """Designate shared zones: the target project may see the zone and manage
+    recordsets of its own in it."""
+
+    def _share(self, owner: str, zone_id: str, target: str):
+        return client.post(
+            f"/v2/zones/{zone_id}/shares",
+            json={"target_project_id": target},
+            headers=_headers(owner),
+        )
+
+    def _shared_zone(self):
+        owner = _token("dns-owner")
+        zone = _create_zone(owner, name="apps.example.org.")
+        response = self._share(owner, zone["id"], "dns-target")
+        assert response.status_code == 201, response.text
+        return owner, _token("dns-target"), zone, response.json()
+
+    def test_share_is_listed_and_zone_marked_shared(self):
+        owner, _target, zone, share = self._shared_zone()
+        assert share["project_id"] == "dns-owner"
+        assert share["target_project_id"] == "dns-target"
+        shares = client.get(f"/v2/zones/{zone['id']}/shares", headers=_headers(owner)).json()
+        assert [sh["id"] for sh in shares["shared_zones"]] == [share["id"]]
+        assert (
+            client.get(f"/v2/zones/{zone['id']}", headers=_headers(owner)).json()["shared"] is True
+        )
+
+    def test_target_sees_the_zone(self):
+        _owner, target, zone, _share = self._shared_zone()
+        zones = client.get("/v2/zones", headers=_headers(target)).json()["zones"]
+        assert [(z["id"], z["project_id"]) for z in zones] == [(zone["id"], "dns-owner")]
+
+    def test_other_projects_do_not_see_the_zone(self):
+        _owner, _target, zone, _share = self._shared_zone()
+        response = client.get(f"/v2/zones/{zone['id']}", headers=_headers(_token("dns-other")))
+        assert response.status_code == 404
+
+    def test_target_creates_and_owns_recordsets(self):
+        _owner, target, zone, _share = self._shared_zone()
+        response = _create_recordset(
+            target, zone["id"], "app1.apps.example.org.", "A", ["192.0.2.1"]
+        )
+        assert response.status_code == 202, response.text
+        assert response.json()["project_id"] == "dns-target"
+        rsets = client.get("/v2/recordsets?type=A", headers=_headers(target)).json()["recordsets"]
+        assert [rs["name"] for rs in rsets] == ["app1.apps.example.org."]
+
+    def test_target_cannot_change_the_owners_recordsets(self):
+        owner, target, zone, _share = self._shared_zone()
+        rs = _create_recordset(
+            owner, zone["id"], "www.apps.example.org.", "A", ["192.0.2.1"]
+        ).json()
+        url = f"/v2/zones/{zone['id']}/recordsets/{rs['id']}"
+        assert (
+            client.put(url, json={"records": ["192.0.2.2"]}, headers=_headers(target)).status_code
+            == 403
+        )
+        assert client.delete(url, headers=_headers(target)).status_code == 403
+
+    def test_owner_may_change_the_targets_recordsets(self):
+        owner, target, zone, _share = self._shared_zone()
+        rs = _create_recordset(
+            target, zone["id"], "app1.apps.example.org.", "A", ["192.0.2.1"]
+        ).json()
+        url = f"/v2/zones/{zone['id']}/recordsets/{rs['id']}"
+        assert (
+            client.put(url, json={"records": ["192.0.2.2"]}, headers=_headers(owner)).status_code
+            == 202
+        )
+
+    def test_target_cannot_update_or_delete_the_zone(self):
+        _owner, target, zone, _share = self._shared_zone()
+        url = f"/v2/zones/{zone['id']}"
+        assert client.patch(url, json={"ttl": 60}, headers=_headers(target)).status_code == 403
+        assert client.delete(url, headers=_headers(target)).status_code == 403
+
+    def test_target_cannot_share_further(self):
+        _owner, target, zone, _share = self._shared_zone()
+        assert self._share(target, zone["id"], "dns-other").status_code == 403
+
+    def test_target_may_create_a_subzone(self):
+        _owner, target, _zone, _share = self._shared_zone()
+        _create_zone(target, name="team.apps.example.org.")
+
+    def test_cannot_share_with_owner_or_twice(self):
+        owner, _target, zone, _share = self._shared_zone()
+        assert self._share(owner, zone["id"], "dns-owner").status_code == 400
+        response = self._share(owner, zone["id"], "dns-target")
+        assert response.status_code == 409
+        assert response.json()["type"] == "duplicate_zone_share"
+
+    def test_shared_zone_needs_delete_shares(self):
+        owner, _target, zone, _share = self._shared_zone()
+        url = f"/v2/zones/{zone['id']}"
+        response = client.delete(url, headers=_headers(owner))
+        assert response.status_code == 400
+        assert response.json()["type"] == "zone_shared"
+        response = client.delete(
+            url, headers=_headers(owner, **{"X-Designate-Delete-Shares": "true"})
+        )
+        assert response.status_code == 202
+        assert db.list_dns_zone_shares(zone["id"], all_projects=True) is None
+
+    def test_unshare(self):
+        owner, target, zone, share = self._shared_zone()
+        url = f"/v2/zones/{zone['id']}/shares/{share['id']}"
+        assert client.delete(url, headers=_headers(owner)).status_code == 204
+        assert client.get(f"/v2/zones/{zone['id']}", headers=_headers(target)).status_code == 404
+        assert (
+            client.get(f"/v2/zones/{zone['id']}", headers=_headers(owner)).json()["shared"] is False
+        )
+
+    def test_unshare_refused_while_target_has_recordsets(self):
+        owner, target, zone, share = self._shared_zone()
+        _create_recordset(target, zone["id"], "app1.apps.example.org.", "A", ["192.0.2.1"])
+        response = client.delete(
+            f"/v2/zones/{zone['id']}/shares/{share['id']}", headers=_headers(owner)
+        )
+        assert response.status_code == 400
+        assert response.json()["type"] == "zone_share_has_recordsets"
