@@ -1554,6 +1554,9 @@ class FloatingIP:
     project_id: str = ""
     dns_domain: str = ""
     dns_name: str = ""
+    # The Designate A record Neutron's dns-integration published for this
+    # address. Internal bookkeeping, not part of the API response.
+    dns_recordset_id: str | None = None
     created_at: datetime = field(default_factory=datetime.utcnow)
     updated_at: datetime = field(default_factory=datetime.utcnow)
     tags: list[str] = field(default_factory=list)
@@ -3543,4 +3546,114 @@ class ServiceProvider:
             "enabled": self.enabled,
             "relay_state_prefix": self.relay_state_prefix,
             "links": {"self": f"/v3/OS-FEDERATION/service_providers/{self.id}"},
+        }
+
+
+# Designate (DNS) models
+
+
+class DnsStatus(str, Enum):
+    """Designate zone and recordset status."""
+
+    ACTIVE = "ACTIVE"
+    PENDING = "PENDING"
+    ERROR = "ERROR"
+
+
+class DnsAction(str, Enum):
+    """The operation Designate is applying to a zone or recordset."""
+
+    NONE = "NONE"
+    CREATE = "CREATE"
+    UPDATE = "UPDATE"
+    DELETE = "DELETE"
+
+
+@dataclass
+class DnsZone:
+    """Represents a Designate zone. ``name`` is a fully qualified domain name
+    with its trailing dot, as Designate stores it."""
+
+    id: str = field(default_factory=lambda: str(uuid4()))
+    name: str = ""
+    email: str = ""
+    ttl: int = 3600
+    serial: int = 1
+    description: str | None = None
+    type: str = "PRIMARY"
+    masters: list[str] = field(default_factory=list)
+    project_id: str = ""
+    pool_id: str = "794ccc2c-d751-44fe-b57f-8894c9f5c842"
+    status: DnsStatus = DnsStatus.ACTIVE
+    action: DnsAction = DnsAction.NONE
+    version: int = 1
+    attributes: dict[str, str] = field(default_factory=dict)
+    created_at: datetime = field(default_factory=datetime.utcnow)
+    updated_at: datetime | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to API response format."""
+        return {
+            "id": self.id,
+            "name": self.name,
+            "email": self.email,
+            "ttl": self.ttl,
+            "serial": self.serial,
+            "description": self.description,
+            "type": self.type,
+            "masters": self.masters,
+            "project_id": self.project_id,
+            "pool_id": self.pool_id,
+            "status": self.status.value,
+            "action": self.action.value,
+            "version": self.version,
+            "attributes": self.attributes,
+            "shared": False,
+            "transferred_at": None,
+            "created_at": format_datetime_utc(self.created_at),
+            "updated_at": format_datetime_utc(self.updated_at) if self.updated_at else None,
+            "links": {"self": f"/v2/zones/{self.id}"},
+        }
+
+
+@dataclass
+class DnsRecordSet:
+    """Represents a Designate recordset: every record of one name and type."""
+
+    id: str = field(default_factory=lambda: str(uuid4()))
+    zone_id: str = ""
+    zone_name: str = ""
+    name: str = ""
+    type: str = "A"
+    records: list[str] = field(default_factory=list)
+    ttl: int | None = None
+    description: str | None = None
+    project_id: str = ""
+    status: DnsStatus = DnsStatus.ACTIVE
+    action: DnsAction = DnsAction.NONE
+    version: int = 1
+    # SOA and the apex NS records belong to Designate, not to the tenant:
+    # they cannot be changed or deleted through the API.
+    managed: bool = False
+    created_at: datetime = field(default_factory=datetime.utcnow)
+    updated_at: datetime | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to API response format."""
+        return {
+            "id": self.id,
+            "zone_id": self.zone_id,
+            "zone_name": self.zone_name,
+            "name": self.name,
+            "type": self.type,
+            "records": self.records,
+            "ttl": self.ttl,
+            "description": self.description,
+            "project_id": self.project_id,
+            "status": self.status.value,
+            "action": self.action.value,
+            "version": self.version,
+            "created_at": format_datetime_utc(self.created_at),
+            "updated_at": format_datetime_utc(self.updated_at) if self.updated_at else None,
+            "links": {"self": f"/v2/zones/{self.zone_id}/recordsets/{self.id}"},
         }

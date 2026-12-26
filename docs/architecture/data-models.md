@@ -830,3 +830,13 @@ class CinderQuota:
 
 - [Tenant Isolation](./tenant-isolation.md) - How resources are isolated
 - [Architecture Overview](./README.md) - System architecture
+
+## DNS Models (Designate)
+
+| Model | Key fields | Notes |
+|-------|------------|-------|
+| `DnsZone` | `name` (FQDN with trailing dot), `email`, `ttl`, `serial`, `type` (`PRIMARY`/`SECONDARY`), `project_id` | Name unique across projects; serial bumps on every change in the zone |
+| `DnsRecordSet` | `zone_id`, `name`, `type`, `records`, `ttl`, `managed` | `managed` marks the SOA and apex NS Designate creates; they cannot be changed or deleted |
+
+`FloatingIP.dns_recordset_id` links a floating IP to the A record Neutron's
+`dns-integration` published for it. It is internal and not in API responses.

@@ -12,6 +12,7 @@ A lightweight OpenStack API emulator for testing purposes. This emulator provide
 | Glance | 9292 | Image service |
 | Neutron | 9696 | Networking service |
 | Octavia | 9876 | Load Balancer service |
+| Designate | 9001 | DNS service (zones, recordsets) |
 | Placement | 8778 | Resource Provider service |
 | Swift | 8080 | Object Storage service |
 | OIDC | 5556 | Embedded OpenID Provider |
@@ -91,6 +92,7 @@ Every service serves Swagger UI at `/docs` and a health probe at `/health`:
 - Glance: http://localhost:9292/docs
 - Neutron: http://localhost:9696/docs
 - Octavia: http://localhost:9876/docs
+- Designate: http://localhost:9001/docs
 - Placement: http://localhost:8778/docs
 - Swift: http://localhost:8080/docs
 - OIDC: http://localhost:5556/docs

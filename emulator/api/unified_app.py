@@ -10,6 +10,7 @@ from fastapi import APIRouter, FastAPI
 
 from emulator.api.cinder import router as cinder_router
 from emulator.api.cloudkitty import router as cloudkitty_router
+from emulator.api.designate import router as designate_router
 from emulator.api.glance import router as glance_router
 
 # Import all service routers
@@ -167,6 +168,12 @@ def create_all_service_apps() -> Dict[str, FastAPI]:
             "2.0",
             "A lightweight OpenStack Octavia (Load Balancer) API emulator",
         ),
+        "designate": create_service_app(
+            "designate",
+            designate_router,
+            "2.1",
+            "A lightweight OpenStack Designate (DNS) API emulator",
+        ),
         "placement": create_service_app(
             "placement",
             placement_router,
@@ -216,6 +223,7 @@ SERVICE_PORTS = {
     "glance": 9292,
     "neutron": 9696,
     "octavia": 9876,
+    "designate": 9001,
     "placement": 8778,
     "swift": 8080,
     "oidc": 5556,
@@ -273,6 +281,7 @@ async def run_all_services_async(host: str = "0.0.0.0", port_offset: int = 0) ->
     print(f"  - Glance (Image):          http://{host}:{ports['glance']}")
     print(f"  - Neutron (Network):       http://{host}:{ports['neutron']}")
     print(f"  - Octavia (Load Balancer): http://{host}:{ports['octavia']}")
+    print(f"  - Designate (DNS):         http://{host}:{ports['designate']}")
     print(f"  - Placement (Resource):    http://{host}:{ports['placement']}")
     print(f"  - Swift (Object Storage):  http://{host}:{ports['swift']}")
     print(f"  - OIDC (OpenID Provider):  http://{host}:{ports['oidc']}")

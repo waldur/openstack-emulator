@@ -103,6 +103,9 @@ spec:
             - name: octavia
               containerPort: 9876
               protocol: TCP
+            - name: designate
+              containerPort: 9001
+              protocol: TCP
             - name: status
               containerPort: 10000
               protocol: TCP

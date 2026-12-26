@@ -53,6 +53,10 @@ spec:
       port: 9876
       targetPort: octavia
       protocol: TCP
+    - name: designate
+      port: 9001
+      targetPort: designate
+      protocol: TCP
     - name: status
       port: 10000
       targetPort: status

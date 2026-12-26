@@ -253,6 +253,34 @@ class NeutronAPIError(StarletteHTTPException):
         self.neutron_detail = detail
 
 
+class DesignateError(Exception):
+    """A Designate API error, raised by the database and rendered by the router.
+
+    Designate answers with a flat body, not the shared ``{"error": ...}``
+    envelope::
+
+        {"code": 409, "type": "duplicate_zone", "message": "Duplicate Zone"}
+
+    The ``type`` is what designate's own client and openstacksdk users match on
+    (``duplicate_zone``, ``duplicate_recordset``, ``invalid_zone_name``), so it is
+    kept here instead of being folded into the message.
+    """
+
+    def __init__(self, status_code: int, designate_type: str, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.designate_type = designate_type
+        self.message = message
+
+
+class DesignateAPIError(StarletteHTTPException):
+    """An error rendered in Designate's own flat envelope."""
+
+    def __init__(self, status_code: int, designate_type: str, message: str) -> None:
+        super().__init__(status_code=status_code, detail=message)
+        self.designate_type = designate_type
+
+
 def add_openstack_exception_handlers(app: FastAPI) -> None:
     """Add OpenStack-style exception handlers to a FastAPI app.
 
@@ -278,6 +306,18 @@ def add_openstack_exception_handlers(app: FastAPI) -> None:
                     "message": exc.detail,
                     "detail": exc.neutron_detail,
                 }
+            },
+        )
+
+    @app.exception_handler(DesignateAPIError)
+    async def designate_exception_handler(request: Request, exc: DesignateAPIError) -> JSONResponse:
+        """Render a Designate error the way Designate does."""
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "code": exc.status_code,
+                "type": exc.designate_type,
+                "message": exc.detail,
             },
         )
 

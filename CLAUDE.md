@@ -154,6 +154,7 @@ For detailed tenant isolation documentation, see [docs/architecture/tenant-isola
 | Glance | 9292 |
 | Neutron | 9696 |
 | Octavia | 9876 |
+| Designate | 9001 |
 | Placement | 8778 |
 | Swift | 8080 |
 | OIDC | 5556 |

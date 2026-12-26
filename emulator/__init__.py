@@ -98,6 +98,7 @@ def main() -> None:
             "glance",
             "neutron",
             "octavia",
+            "designate",
             "placement",
             "swift",
             "oidc",
@@ -108,7 +109,7 @@ def main() -> None:
         ],
         default="all",
         help="Service to run: keystone (5000), nova (8774), cinder (8776), "
-        "glance (9292), neutron (9696), octavia (9876), placement (8778), swift (8080), oidc (5556), cloudkitty (8889), "
+        "glance (9292), neutron (9696), octavia (9876), designate (9001), placement (8778), swift (8080), oidc (5556), cloudkitty (8889), "
         "status (10000), scenarios (8999), or all (default: all)",
     )
     parser.add_argument(

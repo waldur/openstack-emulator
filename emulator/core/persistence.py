@@ -29,6 +29,8 @@ from emulator.core.models import (
     CinderQuota,
     ConsistencyGroup,
     Credential,
+    DnsRecordSet,
+    DnsZone,
     Domain,
     Endpoint,
     FederationMapping,
@@ -326,6 +328,9 @@ PERSISTED: tuple[Collection, ...] = (
     _c("_lb_flavor_profiles", LoadBalancerFlavorProfile),
     _c("_lb_availability_zones", LoadBalancerAvailabilityZone),
     _c("_lb_availability_zone_profiles", LoadBalancerAvailabilityZoneProfile),
+    # Designate
+    _c("_dns_zones", DnsZone),
+    _c("_dns_recordsets", DnsRecordSet),
     # Placement
     _c("_resource_providers", ResourceProvider),
     # Singletons

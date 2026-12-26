@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from emulator.core.database import db
 from emulator.core.exceptions import (
     AutoAddressSubnetError,
+    DesignateError,
     FixedIPAlreadyInUseError,
     ImmutableIpv6ModeError,
     InvalidAllowedAddressPairError,
@@ -945,6 +946,48 @@ def _validate_floating_network(project_id: str | None, network_id: str) -> None:
         )
 
 
+def _validate_floating_ip_dns(data: dict[str, Any]) -> tuple[str, str]:
+    """The ``dns_name`` and ``dns_domain`` of a floating IP create, validated as
+    Neutron's ``dns-integration`` validates them.
+
+    ``dns_name`` is a single label (an FQDN is refused when a domain is given,
+    since Neutron joins the two); ``dns_domain`` is an FQDN with its trailing
+    dot. Neutron stores either alone but publishes only when both are set.
+    """
+    dns_name = (data.get("dns_name") or "").lower()
+    dns_domain = (data.get("dns_domain") or "").lower()
+    if dns_name:
+        labels = dns_name.rstrip(".").split(".")
+        if len(dns_name) > 63 or any(
+            not label
+            or len(label) > 63
+            or not label.replace("-", "").isalnum()
+            or label[0] == "-"
+            or label[-1] == "-"
+            for label in labels
+        ):
+            raise NeutronAPIError(
+                400,
+                "HTTPBadRequest",
+                f"Invalid input for dns_name. Reason: '{dns_name}' not a valid PQDN or FQDN.",
+            )
+        if dns_domain and (len(labels) > 1 or dns_name.endswith(".")):
+            raise NeutronAPIError(
+                400,
+                "HTTPBadRequest",
+                f"Invalid input for dns_name. Reason: '{dns_name}' must be a single label when dns_domain is given.",
+            )
+    if dns_domain and (
+        not dns_domain.endswith(".") or dns_domain.startswith(".") or ".." in dns_domain
+    ):
+        raise NeutronAPIError(
+            400,
+            "HTTPBadRequest",
+            f"Invalid input for dns_domain. Reason: '{dns_domain}' is not a FQDN.",
+        )
+    return dns_name, dns_domain
+
+
 @router.post("/v2.0/floatingips", status_code=201)
 async def create_floating_ip(
     request: dict[str, Any],
@@ -955,6 +998,8 @@ async def create_floating_ip(
     project_id = _resolve_project_id(data, x_auth_token)
     _validate_floating_network(project_id, data.get("floating_network_id", ""))
 
+    dns_name, dns_domain = _validate_floating_ip_dns(data)
+
     try:
         fip = db.create_floating_ip(
             floating_network_id=data.get("floating_network_id", ""),
@@ -963,7 +1008,13 @@ async def create_floating_ip(
             port_id=data.get("port_id"),
             fixed_ip_address=data.get("fixed_ip_address"),
             floating_ip_address=data.get("floating_ip_address"),
+            dns_name=dns_name,
+            dns_domain=dns_domain,
         )
+    except DesignateError as exc:
+        # Neutron's external DNS driver errors, in Neutron's envelope:
+        # DNSDomainNotFound (404) and DuplicateRecordSet (409).
+        raise NeutronAPIError(exc.status_code, exc.designate_type, exc.message) from exc
     except IpAddressGenerationFailureError as exc:
         # Neutron's IpAddressGenerationFailure is a Conflict, so 409. Clients
         # distinguish an exhausted pool from a misconfigured network.
@@ -1004,6 +1055,12 @@ async def update_floating_ip(
     """
     project_id = _lookup_project_id(x_auth_token)
     data = request.get("floatingip", {})
+    for attr in ("dns_name", "dns_domain"):
+        # dns-integration declares both allow_put=False: they are set at create.
+        if attr in data:
+            raise NeutronAPIError(
+                400, "HTTPBadRequest", f"Cannot update read-only attribute {attr}"
+            )
     fip = db.update_floating_ip(
         floatingip_id=floatingip_id,
         project_id=project_id,

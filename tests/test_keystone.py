@@ -150,6 +150,7 @@ class TestTokens:
             "volumev3",
             "network",
             "load-balancer",
+            "dns",
             "placement",
             "object-store",
             "rating",

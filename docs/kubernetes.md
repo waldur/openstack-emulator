@@ -132,6 +132,7 @@ All twelve emulator ports are exposed on that one Service; the emulator binds th
 | 9292 | Glance | 8778 | Placement |
 | 9696 | Neutron | 10000 | Status UI |
 | 9876 | Octavia | 8999 | Scenarios |
+| 9001 | Designate | | |
 
 In practice consumers only need Keystone — clients follow the service catalog, which the emulator builds from the request's `Host` header (see [Service catalog follows the request hostname](#service-catalog-follows-the-request-hostname)).
 

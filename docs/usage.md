@@ -21,6 +21,7 @@ openstack-emulator --service=cinder     # Port 8776
 openstack-emulator --service=glance     # Port 9292
 openstack-emulator --service=neutron    # Port 9696
 openstack-emulator --service=octavia    # Port 9876
+openstack-emulator --service=designate  # Port 9001
 openstack-emulator --service=placement  # Port 8778
 openstack-emulator --service=swift      # Port 8080
 openstack-emulator --service=oidc       # Port 5556 (OpenID Provider)
@@ -100,6 +101,7 @@ it works and what happens to records that fail to load.
 | Glance | 9292 | Image service |
 | Neutron | 9696 | Networking service |
 | Octavia | 9876 | Load Balancer service |
+| Designate | 9001 | DNS service |
 | Placement | 8778 | Resource Provider service |
 | Swift | 8080 | Object Storage service |
 | OIDC | 5556 | Embedded OpenID Provider |
@@ -121,6 +123,7 @@ Each service provides interactive API documentation:
 - Glance: http://localhost:9292/docs
 - Neutron: http://localhost:9696/docs
 - Octavia: http://localhost:9876/docs
+- Designate: http://localhost:9001/docs
 - Placement: http://localhost:8778/docs
 - Swift: http://localhost:8080/docs
 - OIDC: http://localhost:5556/docs
@@ -258,6 +261,7 @@ curl http://localhost:8776/health   # Cinder
 curl http://localhost:9292/health   # Glance
 curl http://localhost:9696/health   # Neutron
 curl http://localhost:9876/health   # Octavia
+curl http://localhost:9001/health   # Designate
 curl http://localhost:8778/health   # Placement
 curl http://localhost:8080/health   # Swift
 curl http://localhost:5556/health   # OIDC

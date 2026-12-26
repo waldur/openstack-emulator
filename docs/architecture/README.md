@@ -50,6 +50,7 @@ The OpenStack Emulator is a lightweight implementation of OpenStack APIs designe
 | Glance | 9292 | Image service for VM images |
 | Neutron | 9696 | Networking service |
 | Octavia | 9876 | Load balancer service |
+| Designate | 9001 | DNS service |
 | Placement | 8778 | Resource provider / capacity tracking service |
 | Swift | 8080 | Object storage service |
 | OIDC | 5556 | Embedded OpenID Provider, for federation tests |
@@ -140,6 +141,7 @@ emulator/
 │   ├── glance.py        # Glance API routes
 │   ├── neutron.py       # Neutron API routes
 │   ├── octavia.py       # Octavia API routes
+│   ├── designate.py     # Designate DNS routes
 │   ├── placement.py     # Placement API routes
 │   ├── swift.py         # Swift object storage routes
 │   ├── oidc.py          # Embedded OpenID Provider routes

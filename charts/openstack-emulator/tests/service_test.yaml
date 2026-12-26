@@ -51,6 +51,9 @@ tests:
           content: { name: octavia, port: 9876, targetPort: octavia, protocol: TCP }
       - contains:
           path: spec.ports
+          content: { name: designate, port: 9001, targetPort: designate, protocol: TCP }
+      - contains:
+          path: spec.ports
           content: { name: status, port: 10000, targetPort: status, protocol: TCP }
       - contains:
           path: spec.ports

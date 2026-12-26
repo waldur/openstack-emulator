@@ -16,6 +16,7 @@ from uuid import NAMESPACE_DNS, uuid4, uuid5
 from emulator.core import persistence
 from emulator.core.exceptions import (
     AutoAddressSubnetError,
+    DesignateError,
     FixedIPAlreadyInUseError,
     InstanceInvalidStateError,
     InvalidAllowedAddressPairError,
@@ -39,6 +40,10 @@ from emulator.core.models import (
     ContainerFormat,
     Credential,
     DiskFormat,
+    DnsAction,
+    DnsRecordSet,
+    DnsStatus,
+    DnsZone,
     Domain,
     Endpoint,
     ExternalGatewayInfo,
@@ -455,6 +460,10 @@ class Database:
         self._l7rules: dict[str, L7Rule] = {}  # key: policy_id:rule_id
         self._next_lb_vip: int = 1  # For generating sequential VIP addresses
 
+        # Storage dictionaries - Designate
+        self._dns_zones: dict[str, DnsZone] = {}
+        self._dns_recordsets: dict[str, DnsRecordSet] = {}
+
         # Storage dictionaries - Nova Extensions
         self._server_volume_attachments: dict[
             str, list[ServerVolumeAttachment]
@@ -760,6 +769,16 @@ class Database:
         )
         self._services[object_store_service.id] = object_store_service
 
+        # DNS service (Designate)
+        dns_service = Service(
+            id=str(uuid4()),
+            name="designate",
+            type="dns",
+            description="OpenStack DNS Service",
+            enabled=True,
+        )
+        self._services[dns_service.id] = dns_service
+
         # Rating service (CloudKitty)
         rating_service = Service(
             id=str(uuid4()),
@@ -778,6 +797,7 @@ class Database:
             "volumev3": volume_service.id,
             "object-store": object_store_service.id,
             "rating": rating_service.id,
+            "dns": dns_service.id,
         }
 
     def _init_default_volume_types(self) -> None:
@@ -1002,6 +1022,7 @@ class Database:
         - Glance (Image): 9292
         - Neutron (Network): 9696
         - Octavia (Load Balancer): 9876
+        - Designate (DNS): 9001
 
         The offset matters because clients reach every service through this
         catalog. Advertising 8774 while Nova listens on 8874 leaves an SDK
@@ -1024,6 +1045,7 @@ class Database:
         glance_url = url_for(9292)
         neutron_url = url_for(9696)
         octavia_url = url_for(9876)
+        designate_url = url_for(9001)
         placement_url = url_for(8778)
         swift_url = url_for(8080)
         rating_url = url_for(8889)
@@ -1152,6 +1174,27 @@ class Database:
                         "region": "RegionOne",
                         "interface": "admin",
                         "url": f"{octavia_url}",
+                    },
+                ],
+            },
+            {
+                "type": "dns",
+                "name": "designate",
+                "endpoints": [
+                    {
+                        "region": "RegionOne",
+                        "interface": "public",
+                        "url": f"{designate_url}",
+                    },
+                    {
+                        "region": "RegionOne",
+                        "interface": "internal",
+                        "url": f"{designate_url}",
+                    },
+                    {
+                        "region": "RegionOne",
+                        "interface": "admin",
+                        "url": f"{designate_url}",
                     },
                 ],
             },
@@ -6513,12 +6556,23 @@ class Database:
         fixed_ip_address: str | None = None,
         floating_ip_address: str | None = None,
         floatingip_id: str | None = None,
+        dns_name: str = "",
+        dns_domain: str = "",
     ) -> FloatingIP | None:
         """Create a new floating IP.
 
         In real OpenStack Neutron, creating a floating IP also creates a port
         on the external network with device_owner='network:floatingip'. This
         port holds the floating IP address and is referenced via floating_port_id.
+
+        With both ``dns_name`` and ``dns_domain`` the address is published in
+        the Designate zone named ``dns_domain`` (``dns-integration``). That
+        happens before anything is stored, so a missing zone or a taken name
+        fails the create the way Neutron does, leaving no floating IP behind.
+
+        Raises:
+            DesignateError: 404 when no zone is named ``dns_domain``, 409 when
+                the name already has an A record.
         """
         with self._lock:
             network = self._networks.get(floating_network_id)
@@ -6606,7 +6660,14 @@ class Database:
                 floating_port_id=floating_port.id,  # Reference to external network port
                 fixed_ip_address=fixed_ip_address,
                 project_id=project_id,
+                dns_name=dns_name,
+                dns_domain=dns_domain,
             )
+            try:
+                self._publish_floating_ip_dns(fip)
+            except DesignateError:
+                del self._ports[floating_port.id]
+                raise
 
             if port_id:
                 fip.status = FloatingIPStatus.ACTIVE
@@ -6720,6 +6781,9 @@ class Database:
             # Delete the associated port on the external network
             if fip.floating_port_id and fip.floating_port_id in self._ports:
                 del self._ports[fip.floating_port_id]
+
+            # Neutron's dns-integration removes the record it published.
+            self._unpublish_floating_ip_dns(fip)
 
             del self._floating_ips[floatingip_id]
             if self.auto_save:
@@ -8908,6 +8972,530 @@ class Database:
             self._l7rules.clear()
             self._next_lb_vip = 1
 
+    # Designate (DNS) operations
+
+    #: The name server every emulated zone is delegated to. Designate fills a
+    #: new zone's SOA and apex NS from its pool; the emulator has one.
+    DNS_NAMESERVER = "ns1.emulator.local."
+
+    #: Record types Designate accepts in a recordset. SOA is listed so a list
+    #: filter on it works; creating one is refused separately.
+    DNS_RECORD_TYPES = (
+        "A",
+        "AAAA",
+        "CAA",
+        "CERT",
+        "CNAME",
+        "MX",
+        "NAPTR",
+        "NS",
+        "PTR",
+        "SOA",
+        "SPF",
+        "SRV",
+        "SSHFP",
+        "TXT",
+    )
+
+    @staticmethod
+    def _dns_fqdn(name: str, what: str) -> str:
+        """A DNS name as Designate stores it: lower case, with its trailing dot.
+
+        Designate refuses a name without the trailing dot rather than adding it,
+        so a client that forgets it fails here exactly as against a real cloud.
+        """
+        if not name or not name.endswith(".") or name.startswith(".") or ".." in name:
+            raise DesignateError(
+                400,
+                "invalid_object",
+                f"Provided object does not match schema: '{name}' is not a '{what}'",
+            )
+        if len(name) > 255 or any(len(label) > 63 for label in name[:-1].split(".")):
+            raise DesignateError(
+                400,
+                "invalid_object",
+                f"Provided object does not match schema: '{name}' is too long",
+            )
+        return name.lower()
+
+    @staticmethod
+    def _dns_in_zone(name: str, zone_name: str) -> bool:
+        return name == zone_name or name.endswith("." + zone_name)
+
+    def _dns_soa_record(self, zone: DnsZone) -> str:
+        mailbox = zone.email.replace("@", ".") + "."
+        return f"{self.DNS_NAMESERVER} {mailbox} {zone.serial} 3584 600 86400 3600"
+
+    def _dns_touch_zone(self, zone: DnsZone) -> None:
+        """Bump a zone's serial, as every change inside it does in Designate."""
+        zone.serial += 1
+        zone.version += 1
+        zone.updated_at = datetime.now(timezone.utc)
+        for rs in self._dns_recordsets.values():
+            if rs.zone_id == zone.id and rs.type == "SOA":
+                rs.records = [self._dns_soa_record(zone)]
+
+    def _dns_visible(self, owner: str, project_id: str | None, all_projects: bool) -> bool:
+        return all_projects or project_id is None or owner == project_id
+
+    def create_dns_zone(
+        self,
+        name: str,
+        project_id: str,
+        email: str | None = None,
+        ttl: int | None = None,
+        description: str | None = None,
+        zone_type: str = "PRIMARY",
+        masters: list[str] | None = None,
+        attributes: dict[str, str] | None = None,
+    ) -> DnsZone:
+        """Create a zone, with the SOA and apex NS recordsets Designate adds.
+
+        Raises:
+            DesignateError: 400 for an invalid name or a PRIMARY zone without an
+                email, 409 for a name already taken in any project, 403 when the
+                zone would sit inside, or above, a zone another project owns.
+        """
+        with self._lock:
+            fqdn = self._dns_fqdn(name, "zonename")
+            zone_type = (zone_type or "PRIMARY").upper()
+            if zone_type not in ("PRIMARY", "SECONDARY"):
+                raise DesignateError(
+                    400, "invalid_object", f"'{zone_type}' is not one of ['PRIMARY', 'SECONDARY']"
+                )
+            if zone_type == "PRIMARY" and not email:
+                raise DesignateError(400, "invalid_object", "'email' is a required property")
+            if zone_type == "SECONDARY" and not masters:
+                raise DesignateError(
+                    400, "invalid_object", "'masters' is a required property for SECONDARY zones"
+                )
+            if ttl is not None and ttl < 1:
+                raise DesignateError(400, "invalid_object", f"{ttl} is less than the minimum of 1")
+            for other in self._dns_zones.values():
+                if other.name == fqdn:
+                    raise DesignateError(409, "duplicate_zone", "Duplicate Zone")
+                if other.project_id == project_id:
+                    continue
+                if fqdn.endswith("." + other.name):
+                    raise DesignateError(
+                        403, "forbidden", "Unable to create subzone in another tenants zone"
+                    )
+                if other.name.endswith("." + fqdn):
+                    raise DesignateError(
+                        403,
+                        "forbidden",
+                        "Unable to create zone because another tenant owns a subzone of the zone",
+                    )
+            zone = DnsZone(
+                name=fqdn,
+                email=email or "",
+                ttl=ttl if ttl is not None else 3600,
+                description=description,
+                type=zone_type,
+                masters=list(masters or []),
+                project_id=project_id,
+                attributes=dict(attributes or {}),
+                created_at=datetime.now(timezone.utc),
+            )
+            self._dns_zones[zone.id] = zone
+            for rs_type, records in (
+                ("SOA", [self._dns_soa_record(zone)]),
+                ("NS", [self.DNS_NAMESERVER]),
+            ):
+                rs = DnsRecordSet(
+                    zone_id=zone.id,
+                    zone_name=zone.name,
+                    name=zone.name,
+                    type=rs_type,
+                    records=records,
+                    project_id=project_id,
+                    managed=True,
+                    created_at=zone.created_at,
+                )
+                self._dns_recordsets[rs.id] = rs
+            if self.auto_save:
+                self.save()
+            return zone
+
+    def get_dns_zone(
+        self, zone_id: str, project_id: str | None = None, all_projects: bool = False
+    ) -> DnsZone | None:
+        """Get a zone by ID, or None when missing or owned by another project."""
+        with self._lock:
+            zone = self._dns_zones.get(zone_id)
+            if zone is None or not self._dns_visible(zone.project_id, project_id, all_projects):
+                return None
+            return zone
+
+    def find_dns_zone_by_name(self, name: str) -> DnsZone | None:
+        """The zone with exactly this name, in any project."""
+        with self._lock:
+            fqdn = name.lower()
+            return next((z for z in self._dns_zones.values() if z.name == fqdn), None)
+
+    def list_dns_zones(
+        self,
+        project_id: str | None = None,
+        all_projects: bool = False,
+        name: str | None = None,
+        status: str | None = None,
+        zone_type: str | None = None,
+        email: str | None = None,
+    ) -> list[DnsZone]:
+        """List zones, filtered as Designate's ``GET /v2/zones`` filters."""
+        with self._lock:
+            zones = [
+                z
+                for z in self._dns_zones.values()
+                if self._dns_visible(z.project_id, project_id, all_projects)
+            ]
+            if name:
+                zones = [z for z in zones if z.name == name.lower()]
+            if status:
+                zones = [z for z in zones if z.status.value == status.upper()]
+            if zone_type:
+                zones = [z for z in zones if z.type == zone_type.upper()]
+            if email:
+                zones = [z for z in zones if z.email == email]
+            return sorted(zones, key=lambda z: z.created_at)
+
+    def update_dns_zone(
+        self,
+        zone_id: str,
+        project_id: str | None = None,
+        all_projects: bool = False,
+        email: str | None = None,
+        ttl: int | None = None,
+        description: str | None = None,
+    ) -> DnsZone | None:
+        """Update a zone's email, TTL or description. The name is immutable."""
+        with self._lock:
+            zone = self.get_dns_zone(zone_id, project_id, all_projects)
+            if zone is None:
+                return None
+            if ttl is not None and ttl < 1:
+                raise DesignateError(400, "invalid_object", f"{ttl} is less than the minimum of 1")
+            if email is not None:
+                zone.email = email
+            if ttl is not None:
+                zone.ttl = ttl
+            if description is not None:
+                zone.description = description
+            self._dns_touch_zone(zone)
+            if self.auto_save:
+                self.save()
+            return zone
+
+    def delete_dns_zone(
+        self, zone_id: str, project_id: str | None = None, all_projects: bool = False
+    ) -> DnsZone | None:
+        """Delete a zone and its recordsets. Returns the zone as Designate does,
+        marked ``PENDING``/``DELETE``, or None when it is not visible.
+
+        Raises:
+            DesignateError: 400 while the zone still has a subzone.
+        """
+        with self._lock:
+            zone = self.get_dns_zone(zone_id, project_id, all_projects)
+            if zone is None:
+                return None
+            if any(z.name.endswith("." + zone.name) for z in self._dns_zones.values()):
+                raise DesignateError(
+                    400, "zone_has_sub_zone", "Please delete any subzones before deleting this zone"
+                )
+            for rs_id in [rs.id for rs in self._dns_recordsets.values() if rs.zone_id == zone.id]:
+                del self._dns_recordsets[rs_id]
+            # Unpublish floating IPs whose record went with the zone.
+            for fip in self._floating_ips.values():
+                if fip.dns_recordset_id and fip.dns_recordset_id not in self._dns_recordsets:
+                    fip.dns_recordset_id = None
+            del self._dns_zones[zone.id]
+            zone.status = DnsStatus.PENDING
+            zone.action = DnsAction.DELETE
+            if self.auto_save:
+                self.save()
+            return zone
+
+    def _dns_validate_records(self, rs_type: str, records: list[str]) -> list[str]:
+        if not records:
+            raise DesignateError(400, "invalid_object", "'records' is too short")
+        for record in records:
+            if rs_type in ("A", "AAAA"):
+                try:
+                    address = ipaddress.ip_address(record)
+                except ValueError:
+                    address = None
+                if address is None or address.version != (4 if rs_type == "A" else 6):
+                    raise DesignateError(
+                        400,
+                        "invalid_object",
+                        f"Provided object does not match schema: '{record}' is not a 'ipv{4 if rs_type == 'A' else 6}'",
+                    )
+            elif rs_type in ("CNAME", "NS", "PTR"):
+                self._dns_fqdn(record, "domainname")
+        return list(records)
+
+    def create_dns_recordset(
+        self,
+        zone_id: str,
+        name: str,
+        rs_type: str,
+        records: list[str],
+        project_id: str | None = None,
+        all_projects: bool = False,
+        ttl: int | None = None,
+        description: str | None = None,
+    ) -> DnsRecordSet | None:
+        """Create a recordset in a zone. None when the zone is not visible.
+
+        Raises:
+            DesignateError: 400 for a bad name, type or record, a name outside
+                the zone, an SOA, or a CNAME next to other records; 409 for a
+                name and type that already exist in the zone.
+        """
+        with self._lock:
+            zone = self.get_dns_zone(zone_id, project_id, all_projects)
+            if zone is None:
+                return None
+            fqdn = self._dns_fqdn(name, "hostname")
+            rs_type = (rs_type or "").upper()
+            if rs_type not in self.DNS_RECORD_TYPES:
+                raise DesignateError(
+                    400, "invalid_object", f"'{rs_type}' is not a supported record type"
+                )
+            if rs_type == "SOA":
+                raise DesignateError(400, "bad_request", "Creating a SOA recordset is not allowed")
+            if not self._dns_in_zone(fqdn, zone.name):
+                raise DesignateError(
+                    400,
+                    "invalid_recordset_location",
+                    "RecordSet is not contained within it's parent zone",
+                )
+            if any(
+                z.id != zone.id
+                and self._dns_in_zone(fqdn, z.name)
+                and z.name.endswith("." + zone.name)
+                for z in self._dns_zones.values()
+            ):
+                raise DesignateError(
+                    400, "invalid_recordset_location", "RecordSet belongs in a child zone"
+                )
+            if ttl is not None and ttl < 1:
+                raise DesignateError(400, "invalid_object", f"{ttl} is less than the minimum of 1")
+            records = self._dns_validate_records(rs_type, records)
+            siblings = [
+                rs
+                for rs in self._dns_recordsets.values()
+                if rs.zone_id == zone.id and rs.name == fqdn
+            ]
+            if any(rs.type == rs_type for rs in siblings):
+                raise DesignateError(409, "duplicate_recordset", "Duplicate RecordSet")
+            if rs_type == "CNAME" and (siblings or fqdn == zone.name):
+                raise DesignateError(
+                    400,
+                    "invalid_recordset_location",
+                    "CNAME recordsets may not share a name with any other records",
+                )
+            if any(rs.type == "CNAME" for rs in siblings):
+                raise DesignateError(
+                    400,
+                    "invalid_recordset_location",
+                    "CNAME recordsets may not share a name with any other records",
+                )
+            rs = DnsRecordSet(
+                zone_id=zone.id,
+                zone_name=zone.name,
+                name=fqdn,
+                type=rs_type,
+                records=records,
+                ttl=ttl,
+                description=description,
+                project_id=zone.project_id,
+                created_at=datetime.now(timezone.utc),
+            )
+            self._dns_recordsets[rs.id] = rs
+            self._dns_touch_zone(zone)
+            if self.auto_save:
+                self.save()
+            return rs
+
+    def get_dns_recordset(
+        self,
+        zone_id: str,
+        recordset_id: str,
+        project_id: str | None = None,
+        all_projects: bool = False,
+    ) -> DnsRecordSet | None:
+        """Get a recordset of a visible zone."""
+        with self._lock:
+            if self.get_dns_zone(zone_id, project_id, all_projects) is None:
+                return None
+            rs = self._dns_recordsets.get(recordset_id)
+            if rs is None or rs.zone_id != zone_id:
+                return None
+            return rs
+
+    def list_dns_recordsets(
+        self,
+        zone_id: str | None = None,
+        project_id: str | None = None,
+        all_projects: bool = False,
+        name: str | None = None,
+        rs_type: str | None = None,
+        data: str | None = None,
+        status: str | None = None,
+    ) -> list[DnsRecordSet] | None:
+        """List recordsets of one zone, or of every visible zone when
+        ``zone_id`` is None. None when the named zone is not visible."""
+        with self._lock:
+            if zone_id is not None:
+                if self.get_dns_zone(zone_id, project_id, all_projects) is None:
+                    return None
+                rsets = [rs for rs in self._dns_recordsets.values() if rs.zone_id == zone_id]
+            else:
+                rsets = [
+                    rs
+                    for rs in self._dns_recordsets.values()
+                    if self._dns_visible(rs.project_id, project_id, all_projects)
+                ]
+            if name:
+                rsets = [rs for rs in rsets if rs.name == name.lower()]
+            if rs_type:
+                rsets = [rs for rs in rsets if rs.type == rs_type.upper()]
+            if data:
+                rsets = [rs for rs in rsets if data in rs.records]
+            if status:
+                rsets = [rs for rs in rsets if rs.status.value == status.upper()]
+            return sorted(rsets, key=lambda rs: (rs.name, rs.type))
+
+    def update_dns_recordset(
+        self,
+        zone_id: str,
+        recordset_id: str,
+        project_id: str | None = None,
+        all_projects: bool = False,
+        records: list[str] | None = None,
+        ttl: int | None = None,
+        description: str | None = None,
+        clear_ttl: bool = False,
+    ) -> DnsRecordSet | None:
+        """Replace a recordset's records, TTL or description.
+
+        Raises:
+            DesignateError: 400 for a managed (SOA, apex NS) recordset or an
+                invalid record.
+        """
+        with self._lock:
+            rs = self.get_dns_recordset(zone_id, recordset_id, project_id, all_projects)
+            if rs is None:
+                return None
+            if rs.managed:
+                raise DesignateError(400, "bad_request", "Managed records may not be updated")
+            if records is not None:
+                rs.records = self._dns_validate_records(rs.type, records)
+            if clear_ttl:
+                rs.ttl = None
+            elif ttl is not None:
+                if ttl < 1:
+                    raise DesignateError(
+                        400, "invalid_object", f"{ttl} is less than the minimum of 1"
+                    )
+                rs.ttl = ttl
+            if description is not None:
+                rs.description = description
+            rs.version += 1
+            rs.updated_at = datetime.now(timezone.utc)
+            self._dns_touch_zone(self._dns_zones[zone_id])
+            if self.auto_save:
+                self.save()
+            return rs
+
+    def delete_dns_recordset(
+        self,
+        zone_id: str,
+        recordset_id: str,
+        project_id: str | None = None,
+        all_projects: bool = False,
+    ) -> DnsRecordSet | None:
+        """Delete a recordset. Returns it marked ``PENDING``/``DELETE``.
+
+        Raises:
+            DesignateError: 400 for a managed (SOA, apex NS) recordset.
+        """
+        with self._lock:
+            rs = self.get_dns_recordset(zone_id, recordset_id, project_id, all_projects)
+            if rs is None:
+                return None
+            if rs.managed:
+                raise DesignateError(400, "bad_request", "Managed records may not be deleted")
+            del self._dns_recordsets[rs.id]
+            for fip in self._floating_ips.values():
+                if fip.dns_recordset_id == rs.id:
+                    fip.dns_recordset_id = None
+            self._dns_touch_zone(self._dns_zones[zone_id])
+            rs.status = DnsStatus.PENDING
+            rs.action = DnsAction.DELETE
+            if self.auto_save:
+                self.save()
+            return rs
+
+    def _publish_floating_ip_dns(self, fip: FloatingIP) -> None:
+        """Publish ``dns_name.dns_domain`` as an A record, as Neutron's
+        ``dns-integration`` does with the Designate external DNS driver.
+
+        The driver writes with Designate admin credentials, so the zone is
+        found by name in any project and the record belongs to the zone's
+        owner.
+
+        Raises:
+            DesignateError: 404 when no zone has the name, 409 when the name
+                already has an A record. The router renders both as Neutron
+                errors.
+        """
+        if not (fip.dns_name and fip.dns_domain):
+            return
+        zone = self.find_dns_zone_by_name(fip.dns_domain)
+        if zone is None:
+            raise DesignateError(
+                404,
+                "DNSDomainNotFound",
+                f"Domain {fip.dns_domain} not found in the external DNS service",
+            )
+        fqdn = f"{fip.dns_name}.{zone.name}".lower()
+        if any(
+            rs.zone_id == zone.id and rs.name == fqdn and rs.type == "A"
+            for rs in self._dns_recordsets.values()
+        ):
+            raise DesignateError(
+                409, "DuplicateRecordSet", f"Name {fqdn} is duplicated in the external DNS service"
+            )
+        rs = self.create_dns_recordset(
+            zone_id=zone.id,
+            name=fqdn,
+            rs_type="A",
+            records=[fip.floating_ip_address],
+            all_projects=True,
+        )
+        fip.dns_recordset_id = rs.id if rs else None
+
+    def _unpublish_floating_ip_dns(self, fip: FloatingIP) -> None:
+        """Remove the A record a floating IP published, if it still exists."""
+        rs = self._dns_recordsets.get(fip.dns_recordset_id or "")
+        if rs is not None:
+            del self._dns_recordsets[rs.id]
+            zone = self._dns_zones.get(rs.zone_id)
+            if zone is not None:
+                self._dns_touch_zone(zone)
+        fip.dns_recordset_id = None
+
+    def reset_designate(self) -> None:
+        """Remove every zone and recordset."""
+        with self._lock:
+            self._dns_zones.clear()
+            self._dns_recordsets.clear()
+            for fip in self._floating_ips.values():
+                fip.dns_recordset_id = None
+
     def _server_allocation(self, server: Server) -> dict[str, int]:
         """What Placement holds for a server: its flavor's VCPU, MEMORY_MB and
         DISK_GB. A stopped server keeps its allocation; a shelved-offloaded one
@@ -9624,6 +10212,13 @@ class Database:
                 namespace="http://docs.openstack.org/neutron/ext/trunk/api/v1.0",
                 description="The trunk extension.",
                 updated="2016-01-01T10:00:00-00:00",
+            ),
+            NeutronExtension(
+                alias="dns-integration",
+                name="DNS Integration",
+                namespace="http://docs.openstack.org/neutron/ext/dns-integration/api/v1.0",
+                description="Provides integration with DNS.",
+                updated="2015-08-15T18:00:00-00:00",
             ),
             NeutronExtension(
                 alias="trunk-details",

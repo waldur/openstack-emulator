@@ -947,6 +947,40 @@ curl -s "http://localhost:5000/v3/projects?tags=managed-by-agent" \
   -H "X-Auth-Token: $TOKEN" | jq '.projects[].name'
 ```
 
+## DNS (Designate)
+
+Zones and recordsets are scoped to the token's project. Changes apply at once,
+so a zone is `ACTIVE` in the 202 response. A new zone gets an SOA and an apex NS
+recordset, which cannot be changed or deleted. Zone names are unique across
+projects, and a project cannot create a zone inside (or above) another
+project's zone. An admin token may add `X-Auth-All-Projects: true` or
+`X-Auth-Sudo-Project-Id: <project>`.
+
+```bash
+ZONE_ID=$(curl -s -X POST http://localhost:9001/v2/zones \
+  -H "X-Auth-Token: $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "apps.example.org.", "email": "hostmaster@example.org", "ttl": 3600}' | jq -r .id)
+
+curl -s -X POST "http://localhost:9001/v2/zones/$ZONE_ID/recordsets" \
+  -H "X-Auth-Token: $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "www.apps.example.org.", "type": "A", "records": ["192.0.2.10"], "ttl": 300}'
+
+curl -s "http://localhost:9001/v2/zones/$ZONE_ID/recordsets" -H "X-Auth-Token: $TOKEN" | jq '.recordsets[] | {name, type, records}'
+```
+
+Neutron's `dns-integration` extension publishes a floating IP when it is
+created with both `dns_name` and `dns_domain`: an A record
+`<dns_name>.<dns_domain>` appears in the zone of that name, and goes when the
+floating IP is deleted. As in Neutron, the two attributes are set at create
+only; an unknown domain is `404 DNSDomainNotFound`, a taken name
+`409 DuplicateRecordSet`.
+
+```bash
+curl -s -X POST http://localhost:9696/v2.0/floatingips \
+  -H "X-Auth-Token: $TOKEN" -H "Content-Type: application/json" \
+  -d "{\"floatingip\": {\"floating_network_id\": \"$EXT_NET_ID\", \"dns_name\": \"app1\", \"dns_domain\": \"apps.example.org.\"}}"
+```
+
 ## Related Documentation
 
 - [Usage Guide](./usage.md) - General usage instructions

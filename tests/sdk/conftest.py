@@ -113,6 +113,7 @@ def reset_database() -> Generator[None, None, None]:
     db.reset_glance()
     db.reset_neutron()
     db.reset_octavia()
+    db.reset_designate()
     db.reset_swift()
     db.reset_oidc()
     # Clear Nova data (no reset method available)
@@ -177,6 +178,7 @@ def openstack_connection(emulator_servers: EmulatorServers) -> Generator[Connect
         network_endpoint_override=emulator_servers.get_url("neutron") + "/v2.0",
         block_storage_endpoint_override=emulator_servers.get_url("cinder") + f"/v3/{project_id}",
         load_balancer_endpoint_override=emulator_servers.get_url("octavia"),
+        dns_endpoint_override=emulator_servers.get_url("designate"),
         placement_endpoint_override=emulator_servers.get_url("placement"),
         # Swift addresses the account through the endpoint itself, which is what
         # confines a client to its own AUTH_<project> account.

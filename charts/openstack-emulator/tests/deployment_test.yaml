@@ -202,6 +202,9 @@ tests:
           content: { name: octavia, containerPort: 9876, protocol: TCP }
       - contains:
           path: spec.template.spec.containers[0].ports
+          content: { name: designate, containerPort: 9001, protocol: TCP }
+      - contains:
+          path: spec.template.spec.containers[0].ports
           content: { name: status, containerPort: 10000, protocol: TCP }
       - contains:
           path: spec.template.spec.containers[0].ports
