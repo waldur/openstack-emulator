@@ -1,0 +1,31 @@
+# The emulator with a RabbitMQ to send its notifications to.
+#
+#   docker compose -f examples/docker-compose.notifications.yml up --build
+#
+# Status UI: http://localhost:10000/notifications   RabbitMQ: http://localhost:15672
+# See docs/notifications.md for a walk-through.
+services:
+  rabbitmq:
+    image: rabbitmq:4.4-management
+    environment:
+      RABBITMQ_DEFAULT_USER: openstack
+      RABBITMQ_DEFAULT_PASS: openstack
+    ports:
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
+
+  openstack-emulator:
+    build: ..
+    image: opennode/openstack-emulator:latest
+    # No need to wait for the broker: notifications are held until it is there.
+    environment:
+      EMULATOR_NOTIFICATION_URL: amqp://openstack:openstack@rabbitmq:5672//
+      EMULATOR_NOTIFICATION_TOPICS: waldur
+    ports:
+      - "127.0.0.1:5000:5000"
+      - "127.0.0.1:8774:8774"
+      - "127.0.0.1:8776:8776"
+      - "127.0.0.1:8999:8999"
+      - "127.0.0.1:9292:9292"
+      - "127.0.0.1:9696:9696"
+      - "127.0.0.1:10000:10000"

@@ -310,32 +310,23 @@ async def list_servers_detail(
     }
 
 
-def _attach_mapped_volumes(server_id: str, mappings: list[BlockDeviceMapping]) -> None:
-    """Attach the existing volumes a server boots with, as Nova does.
+def _mapped_volumes(mappings: list[BlockDeviceMapping]) -> list[tuple[str, bool]]:
+    """The existing volumes a server boots with, in boot order.
 
     Nova turns each ``source_type=volume`` mapping into an attachment on both
     sides: it shows in the server's ``os-volume_attachments`` and in the
     volume's ``attachments``, and detaching or deleting the server goes
-    through it. Volumes are named vda, vdb, ... in boot order.
+    through it.
     """
     volume_mappings = sorted(
         (
             m
             for m in mappings
-            if m.source_type == "volume" and m.uuid and m.destination_type in (None, "volume")
+            if m.source_type == "volume" and m.destination_type in (None, "volume")
         ),
         key=lambda m: (m.boot_index is None or m.boot_index < 0, m.boot_index or 0),
     )
-    for index, mapping in enumerate(volume_mappings):
-        volume_id = mapping.uuid or ""  # never empty: filtered above
-        device = f"/dev/vd{chr(ord('a') + index)}"
-        db.attach_volume_to_server(
-            server_id=server_id,
-            volume_id=volume_id,
-            device=device,
-            delete_on_termination=mapping.delete_on_termination,
-        )
-        db.attach_volume(volume_id=volume_id, server_id=server_id, device=device)
+    return [(m.uuid, m.delete_on_termination) for m in volume_mappings if m.uuid]
 
 
 @router.post("/v2.1/servers", status_code=202)
@@ -398,13 +389,13 @@ async def create_server(
             networks=networks,
             config_drive=req.config_drive,
             description=req.description,
+            volumes=_mapped_volumes(req.block_device_mapping_v2 or []),
         )
     except PortNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except PortInUseError as exc:
         raise HTTPException(status_code=400, detail=f"Port {exc.port_id} is still in use.") from exc
 
-    _attach_mapped_volumes(server.id, req.block_device_mapping_v2 or [])
     if group_id:
         db.add_server_to_group(str(group_id), server.id)
 
@@ -1691,6 +1682,8 @@ async def attach_volume_to_server(
     )
     if not success:
         raise HTTPException(status_code=400, detail="Failed to attach volume")
+    if server:
+        db.notify_server_volume(server, "attach", volume.id)
 
     return {"volumeAttachment": attachment.to_dict()}
 
@@ -1748,6 +1741,8 @@ async def detach_volume_from_server(
             volume_id=attachment.volume_id,
             attachment_id=cinder_attachment.id,
         )
+    if server:
+        db.notify_server_volume(server, "detach", attachment.volume_id)
 
     return Response(status_code=202)
 

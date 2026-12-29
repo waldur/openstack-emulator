@@ -5,6 +5,8 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
+from emulator.core.database import db
+from emulator.core.notifications import SERVICE_EXCHANGES
 from emulator.core.scenario_manager import scenario_manager
 from emulator.core.scenarios import (
     DelayDistribution,
@@ -95,6 +97,25 @@ class LoadPresetRequest(BaseModel):
 
     level: int = Field(ge=0, le=100, description="Load level 0-100%")
     service: str | None = Field(default=None, description="Target service (None for all)")
+
+
+class NotificationRequest(BaseModel):
+    """A notification to send by hand."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    event_type: str = Field(alias="eventType", min_length=1)
+    resource_id: str | None = Field(
+        default=None,
+        alias="resourceId",
+        description="Describe this existing server, volume, network, subnet or port",
+    )
+    payload: dict[str, Any] | None = Field(
+        default=None, description="The payload to send as it is, instead of resourceId"
+    )
+    service: str | None = Field(
+        default=None, description="The sending service; derived from the event type by default"
+    )
 
 
 # =============================================================================
@@ -489,3 +510,58 @@ async def set_load_level(request: LoadPresetRequest) -> dict[str, Any]:
         "scenario": scenario.to_dict(),
         "target_service": request.service,
     }
+
+
+@router.get("/notifications")
+async def list_notifications(
+    after: int = Query(default=0, ge=0, description="Only those with a higher sequence number"),
+    event_type: str | None = Query(default=None, description="Event type; * is a wildcard"),
+    limit: int | None = Query(default=None, ge=1, description="Only the most recent ones"),
+) -> dict[str, Any]:
+    """List recent notifications, oldest first, with what became of each.
+
+    To follow along, pass the last ``sequence`` seen as ``after``.
+    """
+    records = db.notifications.records(after=after, event_type=event_type, limit=limit)
+    return {"notifications": [record.to_dict() for record in records]}
+
+
+@router.get("/notifications/status")
+async def get_notification_status() -> dict[str, Any]:
+    """Show whether notifications are sent, and how many wait for the broker."""
+    return db.notifications.status()
+
+
+@router.post("/notifications", status_code=201)
+async def send_notification(request: NotificationRequest) -> dict[str, Any]:
+    """Send a notification by hand, whether or not what it says happened.
+
+    Nothing changes in the emulator. This is how to test a consumer against a
+    false, stale or repeated message, such as ``compute.instance.delete.end``
+    for a server that is still running.
+    """
+    if (request.resource_id is None) == (request.payload is None):
+        raise HTTPException(status_code=400, detail="Give either resourceId or payload")
+    if request.service is not None and request.service not in SERVICE_EXCHANGES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown service: {request.service}. Valid: {sorted(SERVICE_EXCHANGES)}",
+        )
+    if request.payload is not None:
+        record = db.notifications.emit(request.event_type, request.payload, request.service)
+    else:
+        try:
+            record = db.notify_about(request.event_type, request.resource_id or "")
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    assert record is not None  # only a preset being loaded suppresses it
+    return {"notification": record.to_dict()}
+
+
+@router.delete("/notifications")
+async def clear_notifications() -> dict[str, Any]:
+    """Empty the log. Notifications waiting for the broker are still sent."""
+    db.notifications.clear()
+    return {"message": "Notification log cleared"}

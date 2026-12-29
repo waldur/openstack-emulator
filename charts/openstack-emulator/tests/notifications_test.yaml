@@ -1,0 +1,57 @@
+suite: notifications
+templates:
+  - templates/deployment.yaml
+  # Rendered only so the checksum/preset annotation's include can resolve.
+  - templates/configmap-preset.yaml
+
+tests:
+  - it: sets no environment by default
+    template: templates/deployment.yaml
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[0].env
+
+  - it: passes the URL, topics and delivery settings
+    template: templates/deployment.yaml
+    set:
+      notifications.enabled: true
+      notifications.url: amqp://u:p@rabbitmq//
+      notifications.topics: [waldur, notifications]
+      notifications.delaySeconds: 0.5
+      notifications.durable: false
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env
+          value:
+            - name: EMULATOR_NOTIFICATION_URL
+              value: amqp://u:p@rabbitmq//
+            - name: EMULATOR_NOTIFICATION_TOPICS
+              value: waldur,notifications
+            - name: EMULATOR_NOTIFICATION_DELAY_SECONDS
+              value: "0.5"
+            - name: EMULATOR_NOTIFICATION_DURABLE
+              value: "false"
+
+  - it: prefers a Secret over a URL in clear text
+    template: templates/deployment.yaml
+    set:
+      notifications.enabled: true
+      notifications.url: amqp://u:p@rabbitmq//
+      notifications.existingSecret.name: broker
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env[0]
+          value:
+            name: EMULATOR_NOTIFICATION_URL
+            valueFrom:
+              secretKeyRef:
+                name: broker
+                key: url
+
+  - it: refuses to enable notifications without a broker
+    template: templates/deployment.yaml
+    set:
+      notifications.enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: notifications.url or notifications.existingSecret.name is required when notifications.enabled is true

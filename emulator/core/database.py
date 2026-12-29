@@ -145,6 +145,8 @@ from emulator.core.models import (
     VolumeTransfer,
     VolumeType,
 )
+from emulator.core.notification_payloads import server_payload, volume_payload
+from emulator.core.notifications import NotificationBus, NotificationRecord
 
 logger = logging.getLogger(__name__)
 
@@ -347,6 +349,26 @@ SETTLED_SERVER_ACTIONS: dict[str, tuple[ServerStatus, PowerState]] = {
     "unrescue": (_ACTIVE, PowerState.RUNNING),
 }
 
+# The notification Nova sends when an action is done.
+SERVER_ACTION_EVENTS: dict[str, str] = {
+    "start": "power_on",
+    "os-start": "power_on",
+    "stop": "power_off",
+    "os-stop": "power_off",
+    "reboot_soft": "reboot",
+    "reboot_hard": "reboot",
+    "pause": "pause",
+    "unpause": "unpause",
+    "suspend": "suspend",
+    "resume": "resume",
+    "shelve": "shelve",
+    "unshelve": "unshelve",
+    "rescue": "rescue",
+    "unrescue": "unrescue",
+    "confirmresize": "resize.confirm",
+    "revertresize": "resize.revert",
+}
+
 
 class Database:
     """In-memory database for storing OpenStack resources."""
@@ -367,6 +389,10 @@ class Database:
         # copy of the original instead of silently replacing it.
         self._load_degraded = False
         self._backup_done = False
+
+        # What services announce on the message bus. Not state: it outlives a
+        # reset and is never saved.
+        self.notifications = NotificationBus()
 
         self._init_state()
 
@@ -524,13 +550,15 @@ class Database:
     def reset(self) -> None:
         """Return to the state of a fresh start: every object gone, defaults back.
 
-        Deployment settings (port offset, persistence path, action timing) stay.
+        Deployment settings (port offset, persistence path, action timing, the
+        notification broker) stay.
         Tokens go with the rest, so clients authenticate again, as they would
         after a real cloud was rebuilt. With persistence on, the empty state is
         saved, so a restart does not bring the old objects back.
         """
         with self._lock:
             self._init_state()
+            self.notifications.clear()
             if self.persist_path:
                 self.save()
 
@@ -1224,6 +1252,101 @@ class Database:
             },
         ]
 
+    # Notifications
+    def notify_server(self, server: Server, action: str, state: str | None = None) -> None:
+        """Announce ``compute.instance.<action>.end``."""
+        event_type = f"compute.instance.{action}.end"
+        self.notifications.emit(event_type, server_payload(server, event_type, state))
+
+    def notify_server_volume(self, server: Server, action: str, volume_id: str) -> None:
+        """Announce ``compute.instance.volume.<action>``, which has no ``.end``.
+
+        Nova sends it for a volume attached to or detached from an existing
+        server, not for those of a server being built or deleted.
+        """
+        event_type = f"compute.instance.volume.{action}"
+        payload = server_payload(server, event_type) | {"volume_id": volume_id}
+        self.notifications.emit(event_type, payload)
+
+    def _notify_server_action(self, server: Server, action: str) -> None:
+        """Announce a server action, now or once the task it started has finished."""
+        event = SERVER_ACTION_EVENTS[action]
+        if server.task_finishes_at is None:
+            self.notify_server(server, event)
+            return
+
+        finishes_at, result = server.task_finishes_at, server.task_result
+
+        def announce() -> None:
+            with self._lock:
+                # Deleted, or taken over by another task, which has its own timer
+                if self._servers.get(server.id) is server and server.task_finishes_at in (
+                    None,
+                    finishes_at,
+                ):
+                    server.advance(max(_utcnow(), finishes_at))
+                    # A state reset drops the task, and with it the announcement
+                    if server.status == result:
+                        self.notify_server(server, event)
+
+        timer = threading.Timer(self.server_action_seconds, announce)
+        timer.daemon = True
+        timer.start()
+
+    def _notify_volume(self, volume: Volume, action: str, status: str | None = None) -> None:
+        """Announce ``volume.<action>.end``."""
+        self.notifications.emit(f"volume.{action}.end", self._volume_payload(volume, status))
+
+    def _volume_payload(self, volume: Volume, status: str | None = None) -> dict[str, Any]:
+        volume_type = self._volume_types.get(volume.volume_type) or self.get_volume_type_by_name(
+            volume.volume_type
+        )
+        return volume_payload(volume, volume_type.id if volume_type else None, status=status)
+
+    def _notify_network_resource(self, resource: Network | Subnet | Port, action: str) -> None:
+        """Announce ``network|subnet|port.<action>.end``."""
+        kind = type(resource).__name__.lower()
+        payload: dict[str, Any] = {kind: resource.to_dict()}
+        if action == "delete":
+            payload[f"{kind}_id"] = resource.id
+        self.notifications.emit(f"{kind}.{action}.end", payload)
+
+    def notify_about(self, event_type: str, resource_id: str) -> NotificationRecord | None:
+        """Announce an event about an existing object, whether or not it happened.
+
+        Raises LookupError when the object does not exist and ValueError for an
+        event type that is not about a server, volume, network, subnet or port.
+        """
+        deleted = "deleted" if event_type.endswith("delete.end") else None
+        with self._lock:
+            payload: dict[str, Any]
+            if event_type.startswith("compute.instance."):
+                server = self._servers.get(resource_id)
+                if server is None:
+                    raise LookupError(f"Server {resource_id} could not be found.")
+                payload = server_payload(server, event_type, deleted)
+            elif event_type.startswith("volume."):
+                volume = self._volumes.get(resource_id)
+                if volume is None:
+                    raise LookupError(f"Volume {resource_id} could not be found.")
+                payload = self._volume_payload(volume, deleted)
+            else:
+                kind = event_type.split(".", 1)[0]
+                collections: dict[str, dict[str, Any]] = {
+                    "network": self._networks,
+                    "subnet": self._subnets,
+                    "port": self._ports,
+                }
+                if kind not in collections:
+                    raise ValueError(f"No payload is known for event type {event_type}.")
+                resource = collections[kind].get(resource_id)
+                if resource is None:
+                    raise LookupError(f"{kind.capitalize()} {resource_id} could not be found.")
+                payload = {kind: resource.to_dict()}
+                if deleted:
+                    payload[f"{kind}_id"] = resource_id
+            return self.notifications.emit(event_type, payload)
+
     # Server operations
     def create_server(
         self,
@@ -1240,8 +1363,14 @@ class Database:
         config_drive: bool | None = None,
         server_id: str | None = None,
         description: str | None = None,
+        volumes: list[tuple[str, bool]] | None = None,
     ) -> Server:
-        """Create a new server."""
+        """Create a new server.
+
+        ``volumes`` are the existing volumes it boots with, in boot order, each
+        with its ``delete_on_termination``. They are attached before the server
+        is active, as in Nova, under the names vda, vdb, ...
+        """
         with self._lock:
             server_id = self._claim_id(self._servers, server_id, "server")
             server = Server(
@@ -1290,6 +1419,16 @@ class Database:
 
             self._servers[server_id] = server
 
+            for index, (volume_id, delete_on_termination) in enumerate(volumes or []):
+                device = f"/dev/vd{chr(ord('a') + index)}"
+                self.attach_volume_to_server(
+                    server_id=server_id,
+                    volume_id=volume_id,
+                    device=device,
+                    delete_on_termination=delete_on_termination,
+                )
+                self.attach_volume(volume_id=volume_id, server_id=server_id, device=device)
+
             # Simulate immediate build completion for emulator
             self._complete_server_build(server_id)
 
@@ -1307,6 +1446,7 @@ class Database:
             server.progress = 100
             server.launched_at = datetime.now(timezone.utc)
             server.updated = datetime.now(timezone.utc)
+            self.notify_server(server, "create")
 
     def _bind_server_networks(
         self, server_id: str, server: Server, networks: list[dict[str, Any]]
@@ -1587,8 +1727,9 @@ class Database:
         with self._lock:
             if server_id in self._servers:
                 server = self._servers[server_id]
+                last_state = server.vm_state
+                server.cancel_task()
                 server.status = ServerStatus.DELETED
-                server.terminated_at = datetime.now(timezone.utc)
                 server.updated = datetime.now(timezone.utc)
                 del self._servers[server_id]
                 for group in self._server_groups.values():
@@ -1596,30 +1737,39 @@ class Database:
                         group.members.remove(server_id)
                 for interface in self._server_network_interfaces.pop(server_id, []):
                     self._release_interface_port(interface, server_id)
-                self._detach_server_volumes(server_id)
+                volumes_to_delete = self._detach_server_volumes(server_id)
+                self.notify_server(server, "shutdown", state=last_state)
+                for volume in volumes_to_delete:
+                    del self._volumes[volume.id]
+                    self._notify_volume(volume, "delete", status="deleted")
+                server.terminated_at = datetime.now(timezone.utc)
+                self.notify_server(server, "delete")
                 if self.auto_save:
                     self.save()
                 return True
             return False
 
     # Server actions
-    def _detach_server_volumes(self, server_id: str) -> None:
+    def _detach_server_volumes(self, server_id: str) -> list[Volume]:
         """Release every volume attached to a server that is going away.
 
-        Caller holds the lock. A volume marked ``delete_on_termination`` goes
-        with the instance, as in Nova; the rest return to ``available``.
+        Caller holds the lock. All of them are detached; the ones marked
+        ``delete_on_termination``, which go with the instance as in Nova, are
+        returned for the caller to delete.
         """
+        volumes_to_delete: list[Volume] = []
         for attachment in self._server_volume_attachments.pop(server_id, []):
             volume = self._volumes.get(attachment.volume_id)
             if volume is None:
                 continue
             volume.attachments = [a for a in volume.attachments if a.server_id != server_id]
-            if attachment.delete_on_termination:
-                self._volumes.pop(attachment.volume_id, None)
-                continue
+            if attachment.delete_on_termination and volume not in volumes_to_delete:
+                volumes_to_delete.append(volume)
             if not volume.attachments:
                 volume.status = VolumeStatus.AVAILABLE
             volume.updated_at = datetime.now(timezone.utc)
+            self._notify_volume(volume, "detach")
+        return volumes_to_delete
 
     @staticmethod
     def _check_server_state(
@@ -1664,6 +1814,7 @@ class Database:
                 phases, result = TIMED_SERVER_ACTIONS[action_lower]
                 server.begin_task(phases, result, now, self.server_action_seconds)
                 server.updated = now
+                self._notify_server_action(server, action_lower)
                 if self.auto_save:
                     self.save()
                 return True
@@ -1671,6 +1822,7 @@ class Database:
             if action_lower in SETTLED_SERVER_ACTIONS:
                 server.status, server.power_state = SETTLED_SERVER_ACTIONS[action_lower]
                 server.updated = now
+                self._notify_server_action(server, action_lower)
                 if self.auto_save:
                     self.save()
                 return True
@@ -1690,6 +1842,10 @@ class Database:
             server.original_flavor_id = None
             server.pre_resize_status = None
             server.updated = now
+            if action_lower == "revertresize" and server.status == ServerStatus.SHUTOFF:
+                # Nova brings the server back running, then stops it again
+                self.notify_server(server, "power_off")
+            self._notify_server_action(server, action_lower)
             if self.auto_save:
                 self.save()
             return True
@@ -1742,6 +1898,7 @@ class Database:
             server.status = ServerStatus.VERIFY_RESIZE
             server.power_state = PowerState.SHUTDOWN
             server.updated = datetime.now(timezone.utc)
+            self.notify_server(server, "finish_resize")
             if self.auto_save:
                 self.save()
             return True
@@ -4041,6 +4198,7 @@ class Database:
         if volume:
             volume.status = VolumeStatus.AVAILABLE
             volume.updated_at = datetime.now(timezone.utc)
+            self._notify_volume(volume, "create")
 
     def get_volume(self, volume_id: str, project_id: str | None = None) -> Volume | None:
         """Get a volume by ID.
@@ -4113,12 +4271,14 @@ class Database:
         name: str | None = None,
         description: str | None = None,
         metadata: dict[str, str] | None = None,
+        announce: bool = True,
     ) -> Volume | None:
         """Update a volume.
 
         Args:
             volume_id: The volume ID to update.
             project_id: If provided, verify ownership before updating.
+            announce: False for Cinder's metadata API, which sends no notification.
             Other args: Fields to update.
 
         Returns:
@@ -4137,6 +4297,8 @@ class Database:
             if metadata is not None:
                 volume.metadata = metadata
             volume.updated_at = datetime.now(timezone.utc)
+            if announce:
+                self._notify_volume(volume, "update")
             if self.auto_save:
                 self.save()
             return volume
@@ -4163,6 +4325,7 @@ class Database:
             if volume.attachments:
                 return False
             del self._volumes[volume_id]
+            self._notify_volume(volume, "delete", status="deleted")
             if self.auto_save:
                 self.save()
             return True
@@ -4189,6 +4352,7 @@ class Database:
             if new_size > volume.size and volume.status == VolumeStatus.AVAILABLE:
                 volume.size = new_size
                 volume.updated_at = datetime.now(timezone.utc)
+                self._notify_volume(volume, "resize")
                 if self.auto_save:
                     self.save()
                 return volume
@@ -4235,6 +4399,7 @@ class Database:
             volume.attachments.append(attachment)
             volume.status = VolumeStatus.IN_USE
             volume.updated_at = datetime.now(timezone.utc)
+            self._notify_volume(volume, "attach")
 
             if self.auto_save:
                 self.save()
@@ -4267,6 +4432,7 @@ class Database:
                     if not volume.attachments:
                         volume.status = VolumeStatus.AVAILABLE
                     volume.updated_at = datetime.now(timezone.utc)
+                    self._notify_volume(volume, "detach")
                     if self.auto_save:
                         self.save()
                     return True
@@ -4296,6 +4462,8 @@ class Database:
                 raise ValueError("New volume type must be different from the volume's own.")
             volume.volume_type = vtype.name
             volume.updated_at = datetime.now(timezone.utc)
+            # The one volume event without a phase
+            self.notifications.emit("volume.retype", self._volume_payload(volume))
             if self.auto_save:
                 self.save()
             return volume
@@ -5231,6 +5399,7 @@ class Database:
                 provider_segmentation_id=provider_segmentation_id,
             )
             self._networks[network.id] = network
+            self._notify_network_resource(network, "create")
             if self.auto_save:
                 self.save()
             return network
@@ -5395,6 +5564,7 @@ class Database:
             if port_security_enabled is not None:
                 network.port_security_enabled = port_security_enabled
             network.updated_at = datetime.now(timezone.utc)
+            self._notify_network_resource(network, "update")
             if self.auto_save:
                 self.save()
             return network
@@ -5424,6 +5594,7 @@ class Database:
             for subnet_id in subnets_to_delete:
                 del self._subnets[subnet_id]
             del self._networks[network_id]
+            self._notify_network_resource(network, "delete")
             if self.auto_save:
                 self.save()
             return True
@@ -5494,6 +5665,7 @@ class Database:
                 ipv6_address_mode=ipv6_address_mode,
             )
             self._subnets[subnet.id] = subnet
+            self._notify_network_resource(subnet, "create")
             network.subnets.append(subnet.id)
             if self.auto_save:
                 self.save()
@@ -5676,6 +5848,7 @@ class Database:
             if enable_dhcp is not None:
                 subnet.enable_dhcp = enable_dhcp
             subnet.updated_at = datetime.now(timezone.utc)
+            self._notify_network_resource(subnet, "update")
             if self.auto_save:
                 self.save()
             return subnet
@@ -5706,6 +5879,7 @@ class Database:
             if network and subnet_id in network.subnets:
                 network.subnets.remove(subnet_id)
             del self._subnets[subnet_id]
+            self._notify_network_resource(subnet, "delete")
             if self.auto_save:
                 self.save()
             return True
@@ -5900,6 +6074,10 @@ class Database:
                 allowed_address_pairs=allowed_address_pairs or [],
             )
             self._ports[port.id] = port
+            # Neutron announces ports made through its API, which includes the
+            # ones Nova asks for, but not those it makes for its own routers.
+            if not device_owner.startswith("network:"):
+                self._notify_network_resource(port, "create")
             if self.auto_save:
                 self.save()
             return port
@@ -6045,6 +6223,7 @@ class Database:
             if port_security_enabled is not None:
                 port.port_security_enabled = port_security_enabled
             port.updated_at = datetime.now(timezone.utc)
+            self._notify_network_resource(port, "update")
             if self.auto_save:
                 self.save()
             return port
@@ -6066,6 +6245,7 @@ class Database:
             if project_id is not None and port.project_id != project_id:
                 return False
             del self._ports[port_id]
+            self._notify_network_resource(port, "delete")
             if self.auto_save:
                 self.save()
             return True
@@ -9376,6 +9556,7 @@ class Database:
             #                           'device_owner': 'compute:%s' % zone}}
             port.device_owner = f"compute:{availability_zone}"
             port.updated_at = datetime.utcnow()
+            self._notify_network_resource(port, "update")
 
             interface = ServerNetworkInterface(
                 port_id=port.id,
@@ -9424,13 +9605,16 @@ class Database:
     def _release_interface_port(self, interface: ServerNetworkInterface, server_id: str) -> None:
         """Delete a Nova-created backing port, or unbind a pre-existing one."""
         if interface.nova_created:
-            self._ports.pop(interface.port_id, None)
+            deleted = self._ports.pop(interface.port_id, None)
+            if deleted:
+                self._notify_network_resource(deleted, "delete")
             return
         port = self._ports.get(interface.port_id)
         if port and port.device_id == server_id:
             port.device_id = ""
             port.device_owner = ""
             port.updated_at = datetime.utcnow()
+            self._notify_network_resource(port, "update")
 
     # Server Console Support
 
@@ -10350,6 +10534,7 @@ class Database:
                 source_project_id=project_id,
             )
             self._volume_transfers[transfer.id] = transfer
+            self._notify_volume(volume, "transfer.create")
             return transfer
 
     def list_volume_transfers(
@@ -10392,6 +10577,7 @@ class Database:
             volume = self._volumes.get(transfer.volume_id)
             if volume:
                 volume.project_id = destination_project_id
+                self._notify_volume(volume, "transfer.accept")
 
             transfer.destination_project_id = destination_project_id
             transfer.accepted = True
@@ -10406,6 +10592,9 @@ class Database:
             if project_id and transfer.source_project_id != project_id:
                 return False
             del self._volume_transfers[transfer_id]
+            volume = self._volumes.get(transfer.volume_id)
+            if volume:
+                self._notify_volume(volume, "transfer.delete")
             return True
 
     # Volume Backups

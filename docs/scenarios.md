@@ -51,6 +51,13 @@ The Scenario service allows you to simulate various failure conditions to test y
 |----------|-------------|
 | `rabbitmq_unstable` | Intermittent failures |
 | `rabbitmq_down` | Complete MQ failure |
+| `notifications_lost` | Changes happen, but no notification is sent |
+| `notifications_delayed` | Notifications arrive 20-40 seconds late, out of order |
+| `notifications_duplicated` | Every notification arrives twice |
+| `notifications_malformed` | Notifications arrive with an unreadable body |
+
+The `notifications_*` scenarios act on the [messages services
+send](./notifications.md), not on API responses.
 
 ### Other Scenarios
 
@@ -195,5 +202,6 @@ a scenario is active.
 
 ## Related Documentation
 
+- [Notifications](./notifications.md) - Messages to a broker, and how to break them
 - [Usage Guide](./usage.md) - General usage
 - [API Examples](./api-examples.md) - API reference

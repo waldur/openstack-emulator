@@ -30,6 +30,12 @@ Hardcoded credentials: `admin` / `s4l4dus`, project `admin`, domain `Default`.
 | `persistence.size` | `1Gi` | |
 | `persistence.path` | `/data/emulator-db.json` | Mount dir is derived from this. |
 | `persistence.autoSave` | `true` | Adds `--auto-save`. |
+| `notifications.enabled` | `false` | Send OpenStack notifications to a broker. |
+| `notifications.existingSecret.name` | `""` | Secret holding the broker URL, under `existingSecret.key` (`url`). |
+| `notifications.url` | `""` | The broker URL in clear text, if there is no Secret. |
+| `notifications.topics` | `[notifications]` | Each is a queue named `<topic>.info`. |
+| `notifications.delaySeconds` | `1` | Time between a change and its notification. |
+| `notifications.durable` | `true` | Durable exchanges and queues; RabbitMQ 4.3+ needs them. |
 | `service.type` | `ClusterIP` | All 9 emulator ports exposed. |
 | `ingress.enabled` | `false` | Disabled by default — admin credentials are static. |
 | `gatewayApi.enabled` | `false` | Optional `gateway.networking.k8s.io/v1` HTTPRoute. Off for the same reason as `ingress`. |

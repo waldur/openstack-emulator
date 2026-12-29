@@ -104,6 +104,7 @@ Every service serves Swagger UI at `/docs` and a health probe at `/health`:
 - [Kubernetes Deployment Guide](docs/kubernetes.md) - Helm chart install + cross-namespace use + Ingress/Gateway API
 - [API Examples](docs/api-examples.md) - curl and SDK examples
 - [Federated identity (OIDC)](docs/federation.md) - Keystone federation and the embedded OpenID Provider
+- [Notifications](docs/notifications.md) - Nova, Cinder and Neutron messages on a broker, for CI and demos
 - [Scenario Injection](docs/scenarios.md) - Failure testing guide
 - [Development Guide](docs/development.md) - Code style, adding a service, release pipeline
 - [API Compliance](docs/api-compliance.md) - Comparing the emulator against official OpenStack specs
@@ -122,6 +123,7 @@ openstack-emulator/
 │   └── presets/       # Built-in preset YAMLs (development, production, …)
 ├── charts/
 │   └── openstack-emulator/  # Helm chart published to GitHub Pages
+├── examples/          # Docker Compose demo of notifications
 ├── scripts/
 │   ├── release.py     # Tag-driven release helper (status / check / release X.Y.Z / build)
 │   ├── changelog.sh   # Interactive CHANGELOG.md entry generator

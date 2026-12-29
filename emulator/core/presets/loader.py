@@ -192,7 +192,12 @@ class PresetLoader:
         return self._apply_preset(config)
 
     def _apply_preset(self, config: PresetConfig) -> PresetResult:
-        """Apply a validated preset configuration.
+        """Apply a validated preset, announcing none of it as a change."""
+        with self.db.notifications.suppressed():
+            return self._apply_config(config)
+
+    def _apply_config(self, config: PresetConfig) -> PresetResult:
+        """Create the resources of a validated preset configuration.
 
         Args:
             config: The validated preset configuration.

@@ -159,6 +159,19 @@ def main() -> None:
         help="How long a server start, stop or reboot takes, stepping through "
         "Nova's task states (default: EMULATOR_SERVER_ACTION_SECONDS, else 0 = at once)",
     )
+    parser.add_argument(
+        "--notification-url",
+        default=None,
+        help="Send OpenStack notifications to this AMQP broker, e.g. "
+        "amqp://guest:guest@localhost:5672// (default: EMULATOR_NOTIFICATION_URL, else none). "
+        "Prefer the variable for a URL with a real password: arguments show in process lists",
+    )
+    parser.add_argument(
+        "--notification-topics",
+        default=None,
+        help="Comma-separated notification topics; each is a queue named <topic>.info "
+        "(default: EMULATOR_NOTIFICATION_TOPICS, else notifications)",
+    )
 
     args = parser.parse_args()
 
@@ -174,6 +187,18 @@ def main() -> None:
         from emulator.core.database import db
 
         db.server_action_seconds = args.server_action_seconds
+
+    if args.notification_url is not None or args.notification_topics is not None:
+        from emulator.core.database import db
+        from emulator.core.notifications import parse_topics
+
+        if args.notification_url is not None:
+            db.notifications.config.url = args.notification_url
+        if args.notification_topics is not None:
+            topics = parse_topics(args.notification_topics)
+            if not topics:
+                parser.error("--notification-topics needs at least one topic")
+            db.notifications.config.topics = topics
 
     # Configure persistence
     if args.persist_db:

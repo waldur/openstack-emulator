@@ -931,7 +931,9 @@ async def update_volume_metadata(
     body = await request.json()
     metadata = body.get("metadata", {})
 
-    volume = db.update_volume(volume_id=volume_id, project_id=scope, metadata=metadata)
+    volume = db.update_volume(
+        volume_id=volume_id, project_id=scope, metadata=metadata, announce=False
+    )
     if not volume:
         raise HTTPException(status_code=404, detail="Volume not found")
     return {"metadata": volume.metadata}

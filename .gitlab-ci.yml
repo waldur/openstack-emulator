@@ -76,6 +76,28 @@ Run tests v3.13:
   extends: .test-base
   image: registry.hpc.ut.ee/mirror/library/python:3.13-bullseye
 
+# The notification tests against a real broker. The matrix above runs them on
+# an in-memory transport, which cannot show what RabbitMQ refuses.
+Run notification tests with RabbitMQ:
+  extends: [.python-setup, .gate-rules]
+  stage: test
+  services:
+    - name: registry.hpc.ut.ee/mirror/library/rabbitmq:4.4.2-management
+      alias: rabbitmq
+  variables:
+    EMULATOR_TEST_AMQP_URL: amqp://guest:guest@rabbitmq:5672//
+  script:
+    - |
+      python - <<'EOF'
+      from kombu import Connection
+      import os
+
+      Connection(os.environ["EMULATOR_TEST_AMQP_URL"]).ensure_connection(
+          max_retries=60, interval_start=1, interval_step=0
+      )
+      EOF
+    - pytest --no-cov tests/test_notifications.py
+
 Lint Helm chart:
   image:
     name: "registry.hpc.ut.ee/mirror/alpine/helm:3.12.3"
@@ -104,6 +126,7 @@ Lint Helm chart:
     - mkdir -p rendered-templates/preset && helm template ose charts/openstack-emulator/ --output-dir rendered-templates/preset --set preset.name=development
     # customPreset.yaml is a placeholder body — chart templating doesn't validate preset schema.
     - mkdir -p rendered-templates/customPreset && helm template ose charts/openstack-emulator/ --output-dir rendered-templates/customPreset --set customPreset.enabled=true --set-string customPreset.yaml=placeholder
+    - mkdir -p rendered-templates/notifications && helm template ose charts/openstack-emulator/ --output-dir rendered-templates/notifications --set notifications.enabled=true --set notifications.existingSecret.name=broker
     - mkdir -p rendered-templates/persistence && helm template ose charts/openstack-emulator/ --output-dir rendered-templates/persistence --set persistence.enabled=true
     - mkdir -p rendered-templates/ingress && helm template ose charts/openstack-emulator/ --output-dir rendered-templates/ingress --set ingress.enabled=true --set 'ingress.hosts[0].host=ose.example.com' --set 'ingress.hosts[0].paths[0].path=/' --set 'ingress.hosts[0].paths[0].pathType=Prefix' --set 'ingress.hosts[0].paths[0].port=10000'
     - mkdir -p rendered-templates/gatewayApi && helm template ose charts/openstack-emulator/ --output-dir rendered-templates/gatewayApi --set gatewayApi.enabled=true --set gatewayApi.createGateway=true --set gatewayApi.gateway.gatewayClassName=envoy --set 'gatewayApi.hostnames[0]=ose.example.com' --set 'gatewayApi.rules[0].matches[0].path.type=PathPrefix' --set 'gatewayApi.rules[0].matches[0].path.value=/' --set 'gatewayApi.rules[0].port=10000'
