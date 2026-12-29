@@ -4788,10 +4788,18 @@ async def notifications_page() -> str:
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
         <title>OPENSTACK EMULATOR // NOTIFICATIONS</title>
         {CSS_STYLES}
+        <style>
+            /* Keep every column in view when the window shares the screen */
+            @media (max-width: 1100px) {{
+                th, td {{ padding: 8px 6px !important; font-size: 12px; }}
+                td:nth-child(3), td:nth-child(4), td:nth-child(7) {{ overflow-wrap: anywhere; }}
+                th {{ letter-spacing: 0 !important; }}
+            }}
+        </style>
     </head>
     <body class="min-h-screen">
         <header class="bg-[#0d1117] border-b border-[#1e3a5f] py-6 mb-8">
-            <div class="max-w-7xl mx-auto px-6 flex justify-between items-center">
+            <div class="max-w-7xl mx-auto px-6 flex flex-wrap gap-4 justify-between items-center">
                 <div>
                     <div class="text-[#4a5568] text-xs uppercase tracking-widest mb-1">// MESSAGE BUS</div>
                     <h1 class="text-2xl font-bold text-[#00ff41] tracking-wide">NOTIFICATIONS</h1>
