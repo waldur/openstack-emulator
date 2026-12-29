@@ -29,6 +29,8 @@ dependencies = [
     # The OAuth 2 token endpoint takes form-encoded bodies, which FastAPI parses
     # through python-multipart.
     "python-multipart>=0.0.9",
+    # Speaks AMQP for the notifications services send to a message broker.
+    "kombu>=5.7.0",
 ]
 
 [project.optional-dependencies]

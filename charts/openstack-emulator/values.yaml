@@ -37,6 +37,24 @@ persistence:
   # Inside the container.
   path: /data/emulator-db.json
 
+# Optional OpenStack notifications, sent to an AMQP broker (RabbitMQ) you run.
+notifications:
+  enabled: false
+  # e.g. amqp://user:password@rabbitmq.my-namespace.svc:5672//
+  # Ends up in the Deployment in clear text; prefer existingSecret.
+  url: ""
+  # A Secret holding the URL. Takes precedence over url.
+  existingSecret:
+    name: ""
+    key: url
+  # Each topic is a queue named <topic>.info. Waldur listens on "waldur".
+  topics:
+    - notifications
+  # Time between a change and its notification.
+  delaySeconds: 1
+  # RabbitMQ 4.3 and later refuse non-durable queues by default.
+  durable: true
+
 service:
   type: ClusterIP
   annotations: {}

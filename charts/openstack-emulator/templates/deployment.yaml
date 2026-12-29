@@ -72,6 +72,26 @@ spec:
             {{- range .Values.extraArgs }}
             - {{ . | quote }}
             {{- end }}
+          {{- with .Values.notifications }}
+          {{- if .enabled }}
+          env:
+            - name: EMULATOR_NOTIFICATION_URL
+              {{- if .existingSecret.name }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .existingSecret.name | quote }}
+                  key: {{ .existingSecret.key | quote }}
+              {{- else }}
+              value: {{ required "notifications.url or notifications.existingSecret.name is required when notifications.enabled is true" .url | quote }}
+              {{- end }}
+            - name: EMULATOR_NOTIFICATION_TOPICS
+              value: {{ join "," .topics | quote }}
+            - name: EMULATOR_NOTIFICATION_DELAY_SECONDS
+              value: {{ .delaySeconds | quote }}
+            - name: EMULATOR_NOTIFICATION_DURABLE
+              value: {{ .durable | quote }}
+          {{- end }}
+          {{- end }}
           ports:
             - name: keystone
               containerPort: 5000

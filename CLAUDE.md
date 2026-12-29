@@ -21,6 +21,7 @@ docs/
 ├── kubernetes.md           # Helm chart install + operator guide
 ├── usage.md                # Usage guide
 ├── api-examples.md         # API examples (curl, SDK)
+├── notifications.md        # Messages services send to a broker
 └── scenarios.md            # Failure injection guide
 ```
 

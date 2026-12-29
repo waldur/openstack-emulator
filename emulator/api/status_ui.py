@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import TypedDict
 
 import httpx
-from fastapi import APIRouter, Cookie, HTTPException, Request
+from fastapi import APIRouter, Cookie, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
@@ -4299,6 +4299,9 @@ async def status_page(
                         <a href="/scenarios" class="btn" style="background: linear-gradient(135deg, #f97316 0%, #ea580c 100%); border-color: #f97316;">
                             <span class="mr-2">⚡</span> SCENARIOS {scenarios_badge}
                         </a>
+                        <a href="/notifications" class="btn">
+                            <span class="mr-2">✉</span> NOTIFICATIONS
+                        </a>
                         <a href="/presets" class="btn" style="background: linear-gradient(135deg, #8957e5 0%, #7c3aed 100%); border-color: #8957e5;">
                             <span class="mr-2">📦</span> PRESETS
                         </a>
@@ -4716,6 +4719,129 @@ async def scenarios_page(
     return html
 
 
+# Reads the log every two seconds. Everything from the log reaches the page
+# through textContent: names in it were chosen by API clients.
+NOTIFICATIONS_SCRIPT = """
+<script>
+    const COLORS = {published: '#00ff41', queued: '#ffb000', lost: '#ff4444', no_broker: '#8b949e'};
+    const LIMIT = 100;
+
+    function subject(payload) {
+        const body = payload.port || payload.network || payload.subnet || payload;
+        return body.display_name || body.name || body.instance_id || body.volume_id || body.id || '';
+    }
+
+    function detail(payload) {
+        const body = payload.port || payload.network || payload.subnet || payload;
+        return body.state || body.device_owner || body.status || '';
+    }
+
+    function addRow(record) {
+        const row = document.createElement('tr');
+        const status = record.status + (record.copies > 1 ? ' x' + record.copies : '');
+        const cells = [
+            record.message.timestamp.slice(11, 19), record.service, record.event_type,
+            subject(record.message.payload), detail(record.message.payload),
+            status, record.scenarios.join(', '),
+        ];
+        for (const text of cells) {
+            row.insertCell().textContent = text;
+        }
+        row.cells[5].style.color = COLORS[record.status] || '';
+        row.title = JSON.stringify(record.message.payload, null, 2);
+        return row;
+    }
+
+    async function refresh() {
+        try {
+            const response = await fetch('/api/notifications?limit=' + LIMIT);
+            const data = await response.json();
+            const rows = data.notifications.reverse().map(addRow);
+            document.getElementById('notification-rows').replaceChildren(...rows);
+            document.getElementById('notification-empty').hidden = rows.length > 0;
+            const status = data.status;
+            document.getElementById('notification-status').textContent = !status.enabled
+                ? 'No broker configured: notifications are logged here but sent nowhere.'
+                : (status.connected ? 'Connected to ' : 'Not connected to ') + status.broker
+                    + ', queue ' + status.topics.map(t => t + '.info').join(', ')
+                    + ', ' + status.pending + ' waiting'
+                    + (status.last_error ? '. Last error: ' + status.last_error : '');
+        } catch (error) {
+            document.getElementById('notification-status').textContent = 'Emulator unreachable';
+        }
+    }
+
+    refresh();
+    setInterval(refresh, 2000);
+</script>
+"""
+
+
+@router.get("/notifications", response_class=HTMLResponse)
+async def notifications_page() -> str:
+    """Render the live log of notifications sent to the message bus."""
+    return f"""
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>OPENSTACK EMULATOR // NOTIFICATIONS</title>
+        {CSS_STYLES}
+        <style>
+            /* Keep every column in view when the window shares the screen */
+            @media (max-width: 1100px) {{
+                th, td {{ padding: 8px 6px !important; font-size: 12px; }}
+                td:nth-child(3), td:nth-child(4), td:nth-child(7) {{ overflow-wrap: anywhere; }}
+                th {{ letter-spacing: 0 !important; }}
+            }}
+        </style>
+    </head>
+    <body class="min-h-screen">
+        <header class="bg-[#0d1117] border-b border-[#1e3a5f] py-6 mb-8">
+            <div class="max-w-7xl mx-auto px-6 flex flex-wrap gap-4 justify-between items-center">
+                <div>
+                    <div class="text-[#4a5568] text-xs uppercase tracking-widest mb-1">// MESSAGE BUS</div>
+                    <h1 class="text-2xl font-bold text-[#00ff41] tracking-wide">NOTIFICATIONS</h1>
+                    <p class="text-[#00d4ff] text-sm mt-1" id="notification-status">Loading</p>
+                </div>
+                <div class="flex items-center gap-4">
+                    <a href="/" class="btn btn-primary"><span class="mr-2">←</span> BACK TO STATUS</a>
+                    <a href="/scenarios" class="btn"><span class="mr-2">⚡</span> SCENARIOS</a>
+                </div>
+            </div>
+        </header>
+        <div class="max-w-7xl mx-auto px-6 pb-12">
+            <p class="text-[#4a5568] text-sm mb-4">
+                What Nova, Cinder and Neutron announced, newest first. Hover over a row for its payload.
+                The Message Queue scenarios lose, delay, repeat or corrupt notifications.
+            </p>
+            <table>
+                <thead>
+                    <tr><th>Time (UTC)</th><th>Service</th><th>Event</th><th>Object</th><th>State</th>
+                        <th>Delivery</th><th>Scenarios</th></tr>
+                </thead>
+                <tbody id="notification-rows"></tbody>
+            </table>
+            <p id="notification-empty" class="text-[#4a5568] text-sm mt-4">
+                Nothing yet. Create a server or a volume, and it appears here.
+            </p>
+        </div>
+        {NOTIFICATIONS_SCRIPT}
+    </body>
+    </html>
+    """
+
+
+@router.get("/api/notifications")
+async def api_notifications(limit: int = Query(default=100, ge=1, le=1000)) -> dict:
+    """The recent notifications and the delivery state, for the notifications page."""
+    return {
+        "notifications": [r.to_dict() for r in db.notifications.records(limit=limit)],
+        "status": db.notifications.status(),
+    }
+
+
 @router.get("/presets", response_class=HTMLResponse)
 async def presets_page(
     request: Request,
@@ -4981,6 +5107,9 @@ async def api_create_server(
     if not flavor:
         raise HTTPException(status_code=400, detail="Flavor not found")
 
+    if request.network_id and not db.get_network(request.network_id):
+        raise HTTPException(status_code=400, detail="Network not found")
+
     # Create the server using database method
     server = db.create_server(
         name=request.name,
@@ -4988,6 +5117,7 @@ async def api_create_server(
         image_id=request.image_id or "",
         tenant_id=user["project_id"],
         user_id=user["id"],
+        networks=[{"uuid": request.network_id}] if request.network_id else None,
     )
 
     return {"server": {"id": server.id, "name": server.name, "status": server.api_status}}
@@ -5027,14 +5157,17 @@ async def api_server_action(
         server.cancel_task()
         server.status = ServerStatus.ACTIVE
         server.power_state = PowerState.RUNNING
+        event = "power_on" if action_name == "start" else "reboot"
     elif action_name == "stop":
         server.cancel_task()
         server.status = ServerStatus.SHUTOFF
         server.power_state = PowerState.SHUTDOWN
+        event = "power_off"
     else:
         raise HTTPException(status_code=400, detail=f"Unknown action: {action_name}")
 
     server.updated = datetime.now(timezone.utc)
+    db.notify_server(server, event)
     return {"message": f"Action '{action_name}' executed"}
 
 

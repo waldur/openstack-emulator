@@ -87,6 +87,11 @@ is derived from the model dataclasses — see
 [`emulator/core/persistence.py`](../../emulator/core/persistence.py) and
 [Development](../development.md#persistence).
 
+The database also reports each change to a `NotificationBus`
+([`emulator/core/notifications.py`](../../emulator/core/notifications.py)), which
+logs it and, when a broker is configured, sends it from a background thread. A
+request never waits for the broker. See [Notifications](../notifications.md).
+
 ### 2. One Port Per Service, One Process
 
 Each OpenStack service is a separate FastAPI app listening on its own standard

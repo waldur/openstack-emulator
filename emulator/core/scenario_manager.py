@@ -4,6 +4,7 @@ This module provides centralized scenario management with cross-process
 state sharing via file-based persistence.
 """
 
+import fnmatch
 import random
 import threading
 import time
@@ -12,6 +13,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from emulator.core.scenarios import (
+    NOTIFICATION_FAILURE_TYPES,
     DelayDistribution,
     FailureConfig,
     FailureType,
@@ -42,6 +44,15 @@ class FailureResult:
             "failure_type": self.failure_type.value if self.failure_type else None,
             "scenario_id": self.scenario_id,
         }
+
+
+@dataclass
+class NotificationEffect:
+    """What one active scenario does to a notification."""
+
+    scenario_id: str
+    failure_type: FailureType
+    delay_ms: int = 0
 
 
 @dataclass
@@ -275,6 +286,9 @@ class ScenarioManager:
             scenario_ids: list[str] = []
 
             for scenario in active:
+                if scenario.failure_type in NOTIFICATION_FAILURE_TYPES:
+                    continue
+
                 # Only process scenarios with slow_response failure type
                 if scenario.failure_type != FailureType.SLOW_RESPONSE:
                     # But still check for timeout probability on other scenarios
@@ -334,6 +348,10 @@ class ScenarioManager:
                 if scenario.failure_type == FailureType.SLOW_RESPONSE:
                     continue
 
+                # Skip notification scenarios (handled by notification_effects)
+                if scenario.failure_type in NOTIFICATION_FAILURE_TYPES:
+                    continue
+
                 config = scenario.failure_config
 
                 # Check if this operation is affected
@@ -369,6 +387,40 @@ class ScenarioManager:
                 )
 
             return None
+
+    def notification_effects(self, service: str, event_type: str) -> list[NotificationEffect]:
+        """What the active notification scenarios do to one notification.
+
+        ``affected_resources`` names event types here, with ``*`` as a wildcard
+        (``compute.instance.delete.*``), and ``failure_probability`` is the share
+        of matching notifications affected.
+        """
+        with self._lock:
+            effects: list[NotificationEffect] = []
+            for scenario in self.get_active_scenarios(service):
+                if scenario.failure_type not in NOTIFICATION_FAILURE_TYPES:
+                    continue
+                config = scenario.failure_config
+                if "all" not in config.affected_resources and not any(
+                    fnmatch.fnmatchcase(event_type, pattern)
+                    for pattern in config.affected_resources
+                ):
+                    continue
+                if random.random() >= config.failure_probability:
+                    continue
+                delay = 0
+                if scenario.failure_type == FailureType.NOTIFICATION_DELAYED:
+                    delay = self._calculate_delay_for_profile(scenario.load_profile, "all")
+                now = datetime.now(timezone.utc)
+                for stats in (scenario.stats, self._global_stats):
+                    stats.times_triggered += 1
+                    stats.last_triggered = now
+                    if delay:
+                        stats.total_delay_injected_ms += delay
+                    else:
+                        stats.failures_injected += 1
+                effects.append(NotificationEffect(scenario.id, scenario.failure_type, delay))
+            return effects
 
     def apply_delay(
         self,

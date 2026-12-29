@@ -279,6 +279,9 @@ async def run_all_services_async(host: str = "0.0.0.0", port_offset: int = 0) ->
     print(f"  - CloudKitty (Rating):     http://{host}:{ports['cloudkitty']}")
     print(f"  - Status (Web UI):         http://{host}:{ports['status']}")
     print(f"  - Scenarios (Failure Sim): http://{host}:{ports['scenarios']}")
+    if db.notifications.config.url:
+        queues = ", ".join(f"{topic}.info" for topic in db.notifications.config.topics)
+        print(f"\nSending notifications to {db.notifications.broker}, queue {queues}")
     print(f"\nLog level: {log_level}")
     print("\nPress Ctrl+C to stop all services.\n")
 

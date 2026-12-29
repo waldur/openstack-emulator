@@ -18,6 +18,21 @@ class FailureType(str, Enum):
     TIMEOUT = "timeout"  # Request timeouts (408/504)
     RATE_LIMITED = "rate_limited"  # 429 errors
     CONNECTION_ERROR = "connection_error"  # Simulates network issues
+    # These act on the notifications services send, never on API responses.
+    NOTIFICATION_LOST = "notification_lost"  # Never reaches the broker
+    NOTIFICATION_DELAYED = "notification_delayed"  # Arrives late
+    NOTIFICATION_DUPLICATED = "notification_duplicated"  # Arrives twice
+    NOTIFICATION_MALFORMED = "notification_malformed"  # Arrives unreadable
+
+
+NOTIFICATION_FAILURE_TYPES = frozenset(
+    {
+        FailureType.NOTIFICATION_LOST,
+        FailureType.NOTIFICATION_DELAYED,
+        FailureType.NOTIFICATION_DUPLICATED,
+        FailureType.NOTIFICATION_MALFORMED,
+    }
+)
 
 
 class ScenarioCategory(str, Enum):
@@ -418,6 +433,37 @@ def get_builtin_scenarios() -> list[Scenario]:
                 error_code=503,
                 affected_operations=["create", "update", "delete"],
             ),
+        ),
+        # Notification scenarios: the API works, but whoever listens on the
+        # message bus gets a distorted picture of it.
+        Scenario(
+            id="notifications_lost",
+            name="Notifications Lost",
+            description="Changes happen but no notification about them is sent",
+            category=ScenarioCategory.MESSAGE_QUEUE,
+            failure_type=FailureType.NOTIFICATION_LOST,
+        ),
+        Scenario(
+            id="notifications_delayed",
+            name="Notifications Delayed",
+            description="Notifications arrive 20-40 seconds late, and out of order",
+            category=ScenarioCategory.MESSAGE_QUEUE,
+            failure_type=FailureType.NOTIFICATION_DELAYED,
+            load_profile=LoadProfile(min_delay_ms=20000, max_delay_ms=40000),
+        ),
+        Scenario(
+            id="notifications_duplicated",
+            name="Notifications Duplicated",
+            description="Every notification is delivered twice",
+            category=ScenarioCategory.MESSAGE_QUEUE,
+            failure_type=FailureType.NOTIFICATION_DUPLICATED,
+        ),
+        Scenario(
+            id="notifications_malformed",
+            name="Notifications Malformed",
+            description="Notifications arrive with a truncated, unreadable body",
+            category=ScenarioCategory.MESSAGE_QUEUE,
+            failure_type=FailureType.NOTIFICATION_MALFORMED,
         ),
         # Database scenarios
         Scenario(

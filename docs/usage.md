@@ -56,6 +56,8 @@ single service, since it also applies `--port-offset`, presets and persistence.
 | `--log-level` | `info` | One of `debug`, `info`, `warning`, `error` |
 | `--persist-db` | — | JSON file to restore from at startup and save to |
 | `--auto-save` | off | Write the database on every change instead of on demand |
+| `--notification-url` | — | Send OpenStack notifications to this AMQP broker; see [Notifications](./notifications.md) |
+| `--notification-topics` | `notifications` | Notification topics, comma-separated |
 | `--server-action-seconds` | `0` | How long a server start, stop or reboot takes (also `EMULATOR_SERVER_ACTION_SECONDS`); see below |
 
 ### Server actions
@@ -551,5 +553,6 @@ In Kubernetes the same flags are surfaced as the `preset.name` and `customPreset
 
 - [API Examples](./api-examples.md) - Detailed curl examples
 - [Federated identity (OIDC)](./federation.md) - Keystone federation and the embedded OpenID Provider
+- [Notifications](./notifications.md) - Messages to a broker, for CI and demos
 - [Scenario Injection](./scenarios.md) - Failure testing guide
 - [Kubernetes Deployment](./kubernetes.md) - Helm chart install and operator guide

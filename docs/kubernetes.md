@@ -244,6 +244,24 @@ http://openstack-emulator.<ns>.svc.cluster.local:8999
 
 See [`docs/scenarios.md`](scenarios.md) for the API.
 
+## Notifications
+
+To send [OpenStack notifications](notifications.md) to a RabbitMQ you run, put its
+URL in a Secret and name it:
+
+```bash
+kubectl -n ose create secret generic ose-broker \
+  --from-literal=url='amqp://user:password@rabbitmq.my-namespace.svc:5672//'
+
+helm upgrade openstack-emulator ./charts/openstack-emulator \
+  -n ose --reuse-values \
+  --set notifications.enabled=true \
+  --set notifications.existingSecret.name=ose-broker \
+  --set 'notifications.topics={waldur}'
+```
+
+`notifications.url` takes the URL directly, for a throwaway broker.
+
 ## Uninstall
 
 ```bash
