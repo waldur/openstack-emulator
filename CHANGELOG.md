@@ -4,6 +4,22 @@ All notable changes to openstack-emulator will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.8.0] - 2026-12-30
+
+### Added
+- Send Nova, Cinder and Neutron notifications to an AMQP broker in oslo.messaging's `messagingv2` format, with `--notification-url` and `--notification-topics` (or `EMULATOR_NOTIFICATION_*` variables); without a broker URL nothing is sent
+- Add a log of the last 1,000 notifications, with or without a broker: over HTTP at `/notifications` on the Scenarios service, and live on the status UI's Notifications page
+- Add `POST /notifications` on the Scenarios service to send a notification by hand, including a false one
+- Add scenarios that lose, delay, duplicate or corrupt notifications
+- Add `notifications` values to the Helm chart and a Docker Compose example with RabbitMQ
+
+### Changed
+- Require `kombu` 5.7 or later, a new dependency
+
+### Fixed
+- Fix issuing a Keystone token answering 200 instead of 201
+- Fix the status UI ignoring the network chosen for a new server
+
 ## [0.7.0] - 2026-12-12
 
 ### Added
